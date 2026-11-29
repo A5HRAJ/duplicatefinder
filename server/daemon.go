@@ -104,19 +104,46 @@ func (s *Server) scanAdmissionLocked() string {
 	return ""
 }
 
-// beginMove claims the move slot, reporting false if a scan got in first.
-// MUST be called with moveMu already held: the claim and the scan re-read are
-// one mu critical section, which is what closes the gap between handleMove's
-// cheap pre-lock check and the lock itself (a File Station round trip apart,
-// and unbounded for a second move queued behind a first).
-func (s *Server) beginMove() bool {
+// moveClaim is what beginMove decided.
+type moveClaim int
+
+const (
+	moveClaimed         moveClaim = iota
+	moveScanRunning               // a scan got in first
+	moveResultsReplaced           // the results the files were chosen from are gone
+)
+
+// beginMove claims the move slot for files chosen from tool's results as they
+// stood at scanned (their scannedAt; "" when the caller does not say). MUST
+// be called with moveMu already held: the claim and both re-reads are one mu
+// critical section, which is what closes the gap between handleMove's cheap
+// pre-lock checks and the lock itself (File Station round trips apart).
+//
+// The results are re-read for the same reason as the scan flag: a scan that
+// started AND finished in that gap has replaced the results the pre-lock
+// check compared against, and the move would be vetted against files the
+// user never saw listed. Once the claim is set no scan can start, so the
+// results read here are the ones the move is vetted against.
+func (s *Server) beginMove(tool, scanned string) moveClaim {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.job.Running {
-		return false
+		return moveScanRunning
+	}
+	if scanned != "" && s.resultScannedLocked(tool) != scanned {
+		return moveResultsReplaced
 	}
 	s.moveActive = true
-	return true
+	return moveClaimed
+}
+
+// resultScannedLocked is the scannedAt of tool's stored result, "" when there
+// is none. Caller holds mu.
+func (s *Server) resultScannedLocked(tool string) string {
+	if res := s.results[tool]; res != nil {
+		return res.Scanned
+	}
+	return ""
 }
 
 // endMove releases the claim. Deferred immediately after beginMove so it runs

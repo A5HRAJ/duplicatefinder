@@ -930,7 +930,7 @@ func TestScanRefusedWhileMoveActive(t *testing.T) {
 		t.Fatalf("idle daemon refused a scan: %q", why)
 	}
 	s.moveMu.Lock()
-	if !s.beginMove() {
+	if s.beginMove("", "") != moveClaimed {
 		s.moveMu.Unlock()
 		t.Fatal("beginMove refused on an idle daemon")
 	}
@@ -970,7 +970,7 @@ func TestBeginMoveRefusesAScanThatStartedAfterThePrecheck(t *testing.T) {
 
 	s.moveMu.Lock()
 	defer s.moveMu.Unlock()
-	if s.beginMove() {
+	if s.beginMove("", "") == moveClaimed {
 		t.Fatal("move proceeded against results a scan was already replacing")
 	}
 	s.mu.Lock()
@@ -978,6 +978,47 @@ func TestBeginMoveRefusesAScanThatStartedAfterThePrecheck(t *testing.T) {
 	s.mu.Unlock()
 	if claimed {
 		t.Fatal("a refused move left the claim set — every later scan would be refused forever")
+	}
+}
+
+// The other half of that race: a scan that starts AND finishes between the
+// pre-lock check and the lock leaves no scan running for beginMove to see,
+// but it has replaced the results the files were chosen from. The move must
+// be refused as replaced, and must leave no claim behind.
+func TestBeginMoveRefusesResultsReplacedAfterThePrecheck(t *testing.T) {
+	chosen := "2026-11-28T10:00:00.1Z"
+	s := &Server{results: map[string]*toolResult{"duplicates": {Tool: "duplicates", Scanned: chosen}}}
+
+	s.mu.Lock() // handleMove's pre-lock check passes: same scan, none running
+	precheck := s.resultScannedLocked("duplicates")
+	s.mu.Unlock()
+	if precheck != chosen {
+		t.Fatal("precondition: the pre-lock check should see the chosen scan")
+	}
+
+	// …the destination round trips happen here, and a whole scan runs and
+	// publishes its result meanwhile
+	s.mu.Lock()
+	s.results["duplicates"] = &toolResult{Tool: "duplicates", Scanned: "2026-11-28T10:00:03.7Z"}
+	s.mu.Unlock()
+
+	s.moveMu.Lock()
+	defer s.moveMu.Unlock()
+	if got := s.beginMove("duplicates", chosen); got != moveResultsReplaced {
+		t.Fatalf("a move vetted against results the user never saw: beginMove = %v, want moveResultsReplaced", got)
+	}
+	s.mu.Lock()
+	claimed := s.moveActive
+	s.mu.Unlock()
+	if claimed {
+		t.Fatal("a refused move left the claim set — every later scan would be refused forever")
+	}
+	// The newer scan's own stamp, or a caller that does not say, is claimed.
+	for _, scanned := range []string{"2026-11-28T10:00:03.7Z", ""} {
+		if got := s.beginMove("duplicates", scanned); got != moveClaimed {
+			t.Fatalf("scanned %q: beginMove = %v, want moveClaimed", scanned, got)
+		}
+		s.endMove()
 	}
 }
 
@@ -990,7 +1031,7 @@ func TestScanAdmissionNeverWaitsOnMoveMu(t *testing.T) {
 	s := &Server{results: map[string]*toolResult{}}
 	s.moveMu.Lock()
 	defer s.moveMu.Unlock()
-	if !s.beginMove() {
+	if s.beginMove("", "") != moveClaimed {
 		t.Fatal("beginMove refused on an idle daemon")
 	}
 	defer s.endMove()

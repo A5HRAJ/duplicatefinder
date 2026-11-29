@@ -45,11 +45,17 @@ const (
 	movedMarkIssueMax = 100       // record problems one scan lists by folder
 )
 
-// movedMarkChunk is how many entries one record holds; a bigger move writes
-// several. Small enough that a record stays far below movedMarkFileMax
-// whatever the names, so a reader never has to refuse one the app wrote. A
-// variable only so a test can make it small.
+// movedMarkChunk is how many entries one record holds at most; a bigger move
+// writes several. A count alone cannot keep a record readable — 2,000 paths
+// of 4 KiB each, their quotes and backslashes escaped, come to more than a
+// reader takes — so a record is also split by its encoded size
+// (movedMarkWriteMax). A variable only so a test can make it small.
 var movedMarkChunk = 2000
+
+// movedMarkWriteMax is the most one written record may hold: what a reader
+// accepts, so it never has to refuse a record the app wrote. A variable only
+// so a test can make it small.
+var movedMarkWriteMax = movedMarkFileMax
 
 // movedMarkBytesMax bounds the names a scan holds from records, every folder
 // together: a planted record full of long names must not cost a small NAS
@@ -159,27 +165,42 @@ func leaveMovedMark(sess *fsSession, destShare, destCanon string, landed []strin
 			}
 		}
 	}
-	// One record per movedMarkChunk entries, so none comes near the size a
-	// reader refuses. HTML escaping is off: "&" in a name would otherwise
-	// take six bytes.
+	// One record per movedMarkChunk entries, each split in half again until
+	// it encodes within movedMarkWriteMax, so a reader never refuses one.
+	// HTML escaping is off: "&" in a name would otherwise take six bytes.
 	stamp := time.Now().UTC().Format("20060102-150405")
-	for start := 0; start < len(ents); start += movedMarkChunk {
-		end := start + movedMarkChunk
-		if end > len(ents) {
-			end = len(ents)
-		}
+	folder := markFolderKey(destCanon)
+	var write func(part []movedMarkEntry) error
+	write = func(part []movedMarkEntry) error {
 		var body bytes.Buffer
 		enc := json.NewEncoder(&body)
 		enc.SetEscapeHTML(false)
 		enc.SetIndent("", " ")
-		if err := enc.Encode(movedMarkRecord{About: movedMarkAbout, At: time.Now().UTC().Format(time.RFC3339), Folder: markFolderKey(destCanon), Moved: ents[start:end]}); err != nil {
+		if err := enc.Encode(movedMarkRecord{About: movedMarkAbout, At: time.Now().UTC().Format(time.RFC3339), Folder: folder, Moved: part}); err != nil {
 			return err
+		}
+		if body.Len() > movedMarkWriteMax {
+			if len(part) == 1 {
+				return errors.New("the record of " + part[0].Name + " would be too large to read back")
+			}
+			half := len(part) / 2
+			if err := write(part[:half]); err != nil {
+				return err
+			}
+			return write(part[half:])
 		}
 		buf := make([]byte, 4)
 		if _, err := rand.Read(buf); err != nil {
 			return err
 		}
-		if err := sess.upload(dir, stamp+"-"+hex.EncodeToString(buf)+".json", body.Bytes()); err != nil {
+		return sess.upload(dir, stamp+"-"+hex.EncodeToString(buf)+".json", body.Bytes())
+	}
+	for start := 0; start < len(ents); start += movedMarkChunk {
+		end := start + movedMarkChunk
+		if end > len(ents) {
+			end = len(ents)
+		}
+		if err := write(ents[start:end]); err != nil {
 			return err
 		}
 	}
@@ -220,13 +241,96 @@ func (m *movedMarks) problem(display, why string) {
 
 // load is the walk's enterDir hook: it reads the record folder inside the
 // directory rel (under the pinned root h; display path display, canonical
-// path canon), if it holds one. Records are opened without following any
-// symlink. One that cannot be opened, read or parsed, or that is larger than
-// any record the app writes, is reported (problem), never silently passed
-// over. What a scan reads and holds from records is bounded, and Stop is
-// honoured between records.
+// path canon), if it holds one — and, entering a scan root, the record
+// folders above it (loadAbove).
 func (m *movedMarks) load(h *dirhandle.Handle, rel, display, canon string) {
-	recRel := filepath.Join(rel, movedMarkDir)
+	if rel == "." {
+		m.loadAbove(display, canon)
+	}
+	m.readRecords(h, filepath.Join(rel, movedMarkDir), display, canon, func(sub string) (string, string, bool) {
+		if sub == "" {
+			return display, canon, true
+		}
+		return filepath.Join(display, sub), filepath.Join(canon, sub), true
+	})
+}
+
+// markShareRoot is the shared folder holding canon ("/volume1/Photos" for
+// "/volume1/Photos/a/b"), or "" when canon is not inside one. A variable
+// only so a test can stand a temporary folder in for a shared folder.
+var markShareRoot = func(canon string) string {
+	v := volumeOf(canon, volumeRootsResolved())
+	if v == "" || len(canon) <= len(v)+1 {
+		return ""
+	}
+	share := canon[len(v)+1:]
+	if i := strings.IndexByte(share, '/'); i >= 0 {
+		share = share[:i]
+	}
+	return v + "/" + share
+}
+
+// loadAbove reads the records in the folders above a scan root, up to its
+// shared folder, for what they say about files at or below the root. A
+// folder moved flat is recorded in the folder it landed in (leaveMovedMark),
+// so a scan started inside the moved folder itself would otherwise never
+// read the record that marks its files as moved — and with the app's own
+// record lost, they would count as copies to keep.
+func (m *movedMarks) loadAbove(display, canon string) {
+	top := markShareRoot(canon)
+	if top == "" || canon == top || !strings.HasPrefix(canon, top+"/") {
+		return
+	}
+	for dir := filepath.Dir(canon); ; dir = filepath.Dir(dir) {
+		if rootRel, err := filepath.Rel(dir, canon); err == nil {
+			m.loadAncestor(dir, filepath.ToSlash(rootRel), display, canon)
+		}
+		if dir == top || dir == filepath.Dir(dir) {
+			return
+		}
+	}
+}
+
+// loadAncestor reads the record folder in dir, a folder above the scan root
+// canon (rootRel the root's path below it), keeping only the entries for
+// files at or below the root, registered under the root's display path.
+func (m *movedMarks) loadAncestor(dir, rootRel, display, canon string) {
+	if fi, err := os.Lstat(filepath.Join(dir, movedMarkDir)); err != nil || !fi.IsDir() {
+		return
+	}
+	h, err := dirhandle.Open(dir)
+	if err != nil {
+		m.problem(dir, err.Error())
+		return
+	}
+	defer h.Close()
+	// Pinned, then checked: a folder swapped for a shortcut since the scan
+	// root was resolved is not the folder above it.
+	if c, cerr := h.Canon(); cerr != nil || c != dir {
+		return
+	}
+	m.readRecords(h, movedMarkDir, dir, dir, func(sub string) (string, string, bool) {
+		switch {
+		case sub == rootRel:
+			return display, canon, true
+		case strings.HasPrefix(sub, rootRel+"/"):
+			rest := sub[len(rootRel)+1:]
+			return filepath.Join(display, rest), filepath.Join(canon, rest), true
+		}
+		return "", "", false
+	})
+}
+
+// readRecords reads the record folder recRel under the pinned folder h — the
+// folder holding it has display path display and canonical path canon.
+// Records are opened without following any symlink. One that cannot be
+// opened, read or parsed, or that is larger than any record the app writes,
+// is reported (problem), never silently passed over. What a scan reads and
+// holds from records is bounded, and Stop is honoured between records.
+//
+// place maps an entry's folder below canon ("" for one directly in it) to
+// the display and canonical paths it is registered under; false drops it.
+func (m *movedMarks) readRecords(h *dirhandle.Handle, recRel, display, canon string, place func(sub string) (key, c string, ok bool)) {
 	fi, err := os.Lstat(filepath.Join(h.Path(), recRel))
 	if err != nil || !fi.IsDir() {
 		return
@@ -281,15 +385,15 @@ func (m *movedMarks) load(h *dirhandle.Handle, rel, display, canon string) {
 			if !ok {
 				continue
 			}
+			// A file inside a folder the move landed is registered under
+			// that folder, which the walk enters after this one.
+			key, c, ok := place(sub)
+			if !ok {
+				continue
+			}
 			if m.n >= movedMarkCap || m.bytes+len(ent.Name) > movedMarkBytesMax {
 				m.over = true
 				return
-			}
-			// A file inside a folder the move landed is registered under
-			// that folder, which the walk enters after this one.
-			key, c := display, canon
-			if sub != "" {
-				key, c = filepath.Join(display, sub), filepath.Join(canon, sub)
 			}
 			md := m.dirs[key]
 			if md == nil {
@@ -297,9 +401,12 @@ func (m *movedMarks) load(h *dirhandle.Handle, rel, display, canon string) {
 				m.dirs[key] = md
 			}
 			ent.Name = base
+			// Counted once: two scan roots can read the same record above them.
+			if _, had := md.ents[base]; !had {
+				m.n++
+				m.bytes += len(key) + len(base)
+			}
 			md.ents[base] = ent
-			m.n++
-			m.bytes += len(key) + len(base)
 		}
 	}
 }

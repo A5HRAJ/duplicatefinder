@@ -849,6 +849,53 @@ func TestLostStartReplyWithNoTaskListIsUnsettled(t *testing.T) {
 	}
 }
 
+// The same lost answer on a move that goes through a staging folder (the
+// name is taken at the destination). The staging folder is empty — or cannot
+// even be looked into — only because the file has not arrived yet, and the
+// source is still in place because a copy to another volume removes it only
+// at the end. Saying "nothing was moved" then was wrong the moment File
+// Station finished: the file sat in a hidden folder, its row still listed as
+// in place, recorded nowhere. It is unsettled, like the direct case, and the
+// staging folder is kept for it to land in.
+func TestLostStartReplyOfAStagedMoveIsUnsettled(t *testing.T) {
+	for _, lookupFails := range []bool{false, true} {
+		t.Run(map[bool]string{false: "lookupWorks", true: "lookupFails"}[lookupFails], func(t *testing.T) {
+			f, sess := newMoveVerifyFake(t)
+			dest := filepath.Join(f.root, "dest")
+			os.Mkdir(dest, 0o755)
+			os.WriteFile(filepath.Join(dest, "a.bin"), []byte("a namesake"), 0o644) // forces staging
+			p, want, body := mkMoveFile(t, f, "a.bin")
+			defer func(d time.Duration) { statusGiveUp = d }(statusGiveUp)
+			statusGiveUp = 300 * time.Millisecond
+			f.slowMove, f.lostStart, f.noTaskList = true, true, true
+			f.loseStagingInfo = lookupFails
+			at, err := execMoveFSAt(sess, p, p, "/Backups/dest", dest, []entIdent{want}, nil, true, nil)
+			var ue unsettledError
+			if !errors.As(err, &ue) {
+				t.Fatalf("an unknowable outcome must be reported unsettled, got %v", err)
+			}
+			var mbe movedButError
+			if errors.As(err, &mbe) {
+				t.Fatal("the source is still in place: its row must not be pruned")
+			}
+			if filepath.Base(at) != "a.bin" || !strings.HasPrefix(filepath.Base(filepath.Dir(at)), ".dupfinder-tmp-") || filepath.Dir(filepath.Dir(at)) != dest {
+				t.Fatalf("the landing path in the staging folder must be reported so it is recorded, got %q", at)
+			}
+			if st, serr := os.Stat(filepath.Dir(at)); serr != nil || !st.IsDir() {
+				t.Fatal("the staging folder the file may still land in was removed")
+			}
+			if got, rerr := os.ReadFile(p); rerr != nil || !bytes.Equal(got, body) {
+				t.Fatalf("the source must be untouched (%v)", rerr)
+			}
+			// File Station then finishes: the file is where the report said.
+			f.landPending()
+			if got, rerr := os.ReadFile(at); rerr != nil || !bytes.Equal(got, body) {
+				t.Fatalf("the file must arrive at the reported landing path (%v)", rerr)
+			}
+		})
+	}
+}
+
 // The task list echoes each start's parameters in whatever form DSM parsed
 // them into; only this exact source, destination and remove_src match.
 func TestTaskParamsMatch(t *testing.T) {

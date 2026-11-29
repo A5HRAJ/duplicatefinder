@@ -59,6 +59,16 @@ type MoveReq struct {
 	Scanned string `json:"scanned"`
 }
 
+// writeReplaced refuses a move whose files were chosen from results another
+// scan has replaced since. "replaced" tells the app to fetch the newer
+// results, so the list on screen is the one the next choice is made from.
+func writeReplaced(w http.ResponseWriter) {
+	writeJSON(w, 409, map[string]any{
+		"error":    "these results were replaced by a newer scan since you chose the files, so nothing was moved — choose the files again from the newer results",
+		"replaced": true,
+	})
+}
+
 func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 	req, folderName, ok := decodeMoveRequest(w, r)
 	if !ok {
@@ -75,22 +85,14 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 	// sufficient: mu is dropped on the next line.
 	s.mu.Lock()
 	scanning := s.job.Running
-	current := ""
-	if res := s.results[req.Tool]; res != nil {
-		current = res.Scanned
-	}
+	current := s.resultScannedLocked(req.Tool)
 	s.mu.Unlock()
 	if scanning {
 		writeErr(w, 409, "a scan is running — wait for it to finish before moving files")
 		return
 	}
 	if req.Scanned != "" && req.Scanned != current {
-		// "replaced" tells the app to fetch the newer results, so the list on
-		// screen is the one the next choice is made from.
-		writeJSON(w, 409, map[string]any{
-			"error":    "these results were replaced by a newer scan since you chose the files, so nothing was moved — choose the files again from the newer results",
-			"replaced": true,
-		})
+		writeReplaced(w)
 		return
 	}
 	destH, destCanon, destShare, sess, ok := s.vetDestination(w, r, req.Dest)
@@ -118,17 +120,20 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.moveMu.Unlock()
 
-	// THE guard. The pre-lock check above was taken before a File Station
-	// round trip, and a second move queued here waits for however long the
-	// first one runs — a scan can start in either window, and nothing re-read
-	// the flag afterwards. beginMove re-reads it and claims the slot in one
-	// mu section; two separate acquisitions would rebuild the same TOCTOU.
+	// THE guard. The pre-lock checks above were taken before File Station
+	// round trips, and a scan can start — and finish, replacing the results —
+	// in between. beginMove re-reads both and claims the slot in one mu
+	// section; two separate acquisitions would rebuild the same TOCTOU.
 	//
 	// endMove is deferred here rather than at the end so it covers every exit
 	// path, and because it is registered after moveMu's Unlock it runs first —
 	// the claim is always dropped while moveMu is still held.
-	if !s.beginMove() {
+	switch s.beginMove(req.Tool, req.Scanned) {
+	case moveScanRunning:
 		writeErr(w, 409, "a scan is running — wait for it to finish before moving files")
+		return
+	case moveResultsReplaced:
+		writeReplaced(w)
 		return
 	}
 	defer s.endMove()

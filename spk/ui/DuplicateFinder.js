@@ -753,6 +753,23 @@ Ext.namespace('SYNO.SDS.DuplicateFinder');
 		var one = tool === 'empty_folders' ? 'Folder' : 'File';
 		return n === 1 ? one : one + 's';
 	}
+
+	// The scan a move's rows were chosen from: the scannedAt of the page that
+	// listed them (pageToRows), never state.scannedAt. That one moves on the
+	// moment a newer result is announced, before its page arrives — and a page
+	// that then fails to load leaves the older rows on screen under the newer
+	// stamp, which the daemon would take as current. Rows from two different
+	// scans cannot both be current, so a mixed selection sends a stamp no
+	// result has, and the daemon refuses it as replaced.
+	function rowsScanned(recs) {
+		var at = null;
+		for (var i = 0; i < recs.length; i++) {
+			var v = recs[i].get('scannedAt') || '';
+			if (at === null) at = v;
+			else if (v !== at) return 'mixed';
+		}
+		return at || '';
+	}
 	var IDLE_DESC = {
 		duplicates: 'Find byte-for-byte identical files across your shared folders and reclaim wasted space. Matches are grouped so you can keep one copy and move the rest.',
 		empty_folders: 'Locate folders that contain no files — or nothing but temporary junk like Thumbs.db — so you can tidy up the directory tree on your DiskStation.',
@@ -1579,7 +1596,8 @@ Ext.namespace('SYNO.SDS.DuplicateFinder');
 					// which reads exactly like a backend bug.
 					'id', 'name', 'path', 'size', 'date', 'created', 'captured',
 					'hash', 'ext', 'prot', 'isDir', 'gidx', 'grpLabel', 'ord',
-					'verdict', 'evidence', 'nomove', 'links', 'alloc', 'junk', 'junkEx', 'out'
+					'verdict', 'evidence', 'nomove', 'links', 'alloc', 'junk', 'junkEx', 'out',
+					'scannedAt'
 				]),
 				paramNames: { start: 'offset', limit: 'limit', sort: 'sort', dir: 'dir' },
 				groupField: 'gidx',
@@ -2124,6 +2142,10 @@ Ext.namespace('SYNO.SDS.DuplicateFinder');
 		pageToRows: function (tool, j) {
 			var me = this, rows = [], ord = 0, grpIds = {};
 			var total = j.total || {};
+			// Every row carries the scan its page came from: that, not the
+			// newest scan the daemon has announced, is what a move made from
+			// these rows was chosen from (see rowsScanned).
+			var scannedAt = j.scannedAt || '';
 			this.noteResultMeta(tool, j);
 			if (isGrouped(tool)) {
 				Ext.each(j.groups || [], function (g, gi) {
@@ -2157,7 +2179,7 @@ Ext.namespace('SYNO.SDS.DuplicateFinder');
 							// beforerowselect), so nothing there is "protected"
 							// in the reference-folder sense.
 							prot: tool === 'duplicates' && !!f.prot,
-							gidx: gKey, grpLabel: label, ord: ord++
+							gidx: gKey, grpLabel: label, ord: ord++, scannedAt: scannedAt
 						}));
 					});
 				});
@@ -2165,7 +2187,7 @@ Ext.namespace('SYNO.SDS.DuplicateFinder');
 				Ext.each(j.files || [], function (f) {
 					rows.push(Ext.apply({}, f, {
 						prot: !!f.prot,
-						gidx: '', grpLabel: '', ord: ord++
+						gidx: '', grpLabel: '', ord: ord++, scannedAt: scannedAt
 					}));
 				});
 			}
@@ -3557,7 +3579,7 @@ Ext.namespace('SYNO.SDS.DuplicateFinder');
 			// And the scan the selection was made from: should another scan
 			// replace these results before the move is sent, the daemon
 			// refuses rather than acting on paths the user did not see listed.
-			var scanned = this.state.scannedAt[tool] || '';
+			var scanned = rowsScanned(recs);
 			// Fingerprint of the batch this dialog was opened for. The records
 			// are captured, so a selection REPLACED between here and the pick
 			// would move rows the user is no longer pointing at — and the pick
