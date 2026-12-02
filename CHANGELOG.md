@@ -4,6 +4,57 @@ Notable changes to Duplicate Finder. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are the
 package versions shown in Package Center.
 
+## [1.1.14] - 2026-12-02
+
+### Changed
+- Every move between two disks (to a USB disk, say) now copies each file,
+  makes sure the copy is saved on the destination disk, and only then
+  deletes the original, with Verify on or off. Small moves between disks
+  with Verify off are slower than before, because they now wait for the
+  disk. Duplicate Finder's service user now needs read access to the
+  destination shared folder for every such move, not only checked ones.
+
+### Fixed
+- A power cut during a move between disks could lose files: the original
+  was deleted while its copy was still only in the NAS's memory. On a
+  DS124, a reset partway through a move to a USB disk lost four files that
+  the report listed as moved. The same test now loses nothing.
+- Unplugging a USB disk that a move was copying to stopped Duplicate
+  Finder, because DSM ends every program holding something open on a disk
+  it unmounts. Nothing stays open on a disk during a move now; the app
+  keeps running and reports what was and was not moved.
+- A duplicates scan that could not read a file (a disk unplugged
+  mid-scan, a damaged file) left it out without a word, so its copy
+  looked unique and the scan said "completed" with no problems. Such
+  files are now listed among the scan's issues, explained as left out of
+  the comparison; advice about permissions now appears only for folders
+  the app was refused.
+- An interrupted move could leave a hidden holding folder
+  (`.dupfinder-tmp-…`) at the destination, or an original under a hidden
+  name (`.dupfinder-del-…`), for you to remove by hand. The next move or
+  scan now tidies these up: an empty holding folder is removed, and a
+  hidden original is deleted only when its copy matches it byte for byte;
+  otherwise it gets its name back and the report says both copies exist.
+- DSM can answer that a delete succeeded when it did not (seen on a
+  damaged exFAT USB disk). A delete is now believed only once the item is
+  gone.
+- A move could act on a list that a newer scan replaced in the moment
+  between its checks. It is now refused as "replaced".
+- A move whose copy reply from File Station was lost reported "nothing was
+  moved" while the copy could still arrive. It now says the files may
+  still arrive, and where.
+- A move made from rows of an older page could send the newest scan's
+  stamp instead of the stamp of the scan the rows came from.
+- A scan started inside a folder that files had been moved into missed
+  the record of those moves kept in a folder above it, so moved copies
+  could look like originals.
+- A move of thousands of files with very long paths could write a record
+  of the moved files too large to read back.
+- A folder holding hundreds of junk files with very long paths could not
+  be confirmed empty, because File Station's reply was cut off at 1 MiB.
+  Replies up to 16 MiB are now read, and larger ones asked for in smaller
+  pages.
+
 ## [1.1.13] - 2026-11-17
 
 ### Added
