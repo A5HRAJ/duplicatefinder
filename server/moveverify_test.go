@@ -88,6 +88,22 @@ type moveVerifyFake struct {
 	// away makes the share's disk unplugged: DSM drops the shared folder,
 	// and every lookup in it, the share itself included, finds nothing.
 	away bool
+	// lostRename, when it returns true for a Rename (share-space path and new
+	// name), performs it and then loses the reply; loseInfo loses the reply
+	// to every getinfo asking about a path it returns true for.
+	lostRename func(path, name string) bool
+	loseInfo   func(path string) bool
+}
+
+// hangUp drops the connection without a reply: an answer lost on the wire.
+func hangUp(w http.ResponseWriter) bool {
+	if hj, ok := w.(http.Hijacker); ok {
+		if conn, _, err := hj.Hijack(); err == nil {
+			conn.Close()
+			return true
+		}
+	}
+	return false
 }
 
 type fakeTask struct {
@@ -205,6 +221,13 @@ func newMoveVerifyFake(t *testing.T) (*moveVerifyFake, *fsSession) {
 				}
 				var paths []string
 				json.Unmarshal([]byte(r.FormValue("path")), &paths)
+				if f.loseInfo != nil {
+					for _, p := range paths {
+						if f.loseInfo(p) && hangUp(w) {
+							return
+						}
+					}
+				}
 				if f.loseStagingInfo {
 					for _, p := range paths {
 						if strings.Contains(p, ".dupfinder-tmp-") {
@@ -367,6 +390,9 @@ func newMoveVerifyFake(t *testing.T) (*moveVerifyFake, *fsSession) {
 					return
 				}
 				os.Rename(f.real(ps[i]), filepath.Join(filepath.Dir(f.real(ps[i])), ns[i]))
+				if f.lostRename != nil && f.lostRename(ps[i], ns[i]) && hangUp(w) {
+					return
+				}
 			}
 			fakeEnv(w, 0, nil)
 		case "SYNO.FileStation.Delete":

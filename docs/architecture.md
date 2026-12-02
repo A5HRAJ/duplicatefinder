@@ -306,14 +306,23 @@ rename. Both are settled at the start of the next move or scan, the first
 moment a DSM session is at hand and no move can run. An empty holding folder
 is removed (recursive=false); one holding anything is left, since the report
 names it. A hidden original is deleted only when it matches its copy byte for
-byte (a folder: every entry); anything else puts it back under its own name,
-and the latest report is updated if it is still that move's. A delete is
-believed only once its target is gone: DSM can answer that a delete succeeded
-when the disk refused it (an exFAT disk unplugged mid-write), and the item
-stays listed until the disk lets it go. A holding folder that cannot be
-found is kept while its disk may be away (neither it nor its parent can be
-seen) and settled once File Station lists the shared folder again: a disk
-can come back without folders made moments before it was unplugged.
+byte (a folder: every entry), the copy has been forced onto its disk as
+during a move (the file at its path may be a newer one, still in memory),
+and the original still has the size and modified time it was compared with
+(a program could have written to it meanwhile); anything else puts it back
+under its own name — the report saying both copies exist, or that the
+original is the only one when the copy has gone — and the latest report is
+updated if it is still that move's. A delete is believed only once its
+target is gone: DSM can answer that a delete succeeded when the disk refused
+it (an exFAT disk unplugged mid-write), and the item stays listed until the
+disk lets it go. An item File Station cannot find is settled only once it
+lists the item's shared folder: File Station finds nothing on an unplugged
+USB disk, and the disk brings its entries back when it returns — or comes
+back without folders made moments before it was unplugged. An original whose
+retirement lost File Station's answers (a rename or a delete whose outcome
+could not be looked up) is listed too, and its journal entry marked, since
+it may be under its hidden name whatever the result says. A list that cannot
+be saved keeps the journal, whose replay at the next start lists it again.
 
 `var/scan.interrupted` records a scan in flight: its tools, generation and
 normalized request. Found at daemon start it means the scan died, and the app
@@ -441,7 +450,9 @@ rename forced out too, and only then is the original retired: renamed to a
 hidden name beside itself — one atomic step that takes it out of reach of
 anything still writing to its path — re-checked against what was recorded,
 and deleted. A copy that does not match, or cannot be confirmed as saved, is
-discarded and the original is untouched; an original that changed meanwhile
+discarded with its holding folder — only while that folder holds nothing
+but the copy, since anything else in it may exist nowhere else — and the
+original is untouched; an original that changed meanwhile
 is put back under its own name and both copies are reported. Flushing needs
 the copy opened, so the package user needs read access to the destination
 share whether or not Verify is on. The one recursive delete in the package

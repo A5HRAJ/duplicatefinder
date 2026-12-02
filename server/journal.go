@@ -64,6 +64,11 @@ type journalLine struct {
 	Gone    []string `json:"gone,omitempty"`
 	Dirs    []string `json:"dirs,omitempty"`
 	Folder  string   `json:"folder,omitempty"`
+	// Check marks an entry whose original may still be under its hidden
+	// name although the entry moved: File Station's answers were lost and the
+	// delete could not be confirmed. Its replay notes it for tidying like an
+	// entry that did not move.
+	Check bool `json:"check,omitempty"`
 	// End closes a batch whose outcome reached the records and its report.
 	End bool `json:"end,omitempty"`
 }
@@ -157,6 +162,8 @@ type fileTrack struct {
 	// left collects, for the whole batch, what may need tidying up after it
 	// (tidy.go); nil collects nothing.
 	left *batchLeft
+	// noted is set once stuck noted the original for tidying.
+	noted bool
 }
 
 func (t *fileTrack) fsPath(share string) string {
@@ -212,6 +219,7 @@ func (t *fileTrack) stuck(it tidyItem) {
 	}
 	it.Src, it.ReportID = t.src, t.left.reportID
 	t.left.retired = append(t.left.retired, it)
+	t.noted = true
 }
 
 // placed records that the entry is now at share. It has already happened,
@@ -379,7 +387,7 @@ func (s *Server) replayMoveJournal() {
 				folder = l.Folder
 			}
 			done[l.Done] = l
-			if !l.Moved {
+			if !l.Moved || l.Check {
 				retired(cur)
 			}
 			cur = nil
@@ -415,7 +423,9 @@ func (s *Server) replayMoveJournal() {
 			s.publishMoveReport(interruptedReport(begin, done, unsettled, folder))
 		}
 	}
-	s.addTidy(tidy...)
+	if err := s.addTidy(tidy...); err != nil {
+		return // the journal stays: the next start notes them again
+	}
 	if err := s.saveState(); err != nil {
 		s.noteSaveError(err)
 		return // the journal stays: it holds what the saved state does not

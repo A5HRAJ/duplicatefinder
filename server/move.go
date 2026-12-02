@@ -228,12 +228,17 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	saved := false
-	defer func() { jr.finish(saved) }()
 	// What a file cut short leaves behind is noted for the next move or scan
-	// to tidy up (tidy.go). Registered after the journal's finish, so it runs
-	// first: once the journal is gone, this note is the only record.
+	// to tidy up (tidy.go), before the journal goes: once it is gone, this
+	// note is the only record. A note that could not be saved keeps the
+	// journal, whose replay at the next start notes it again.
 	left := &batchLeft{reportID: req.ID}
-	defer s.noteLeftovers(left)
+	defer func() {
+		if err := s.noteLeftovers(left); err != nil {
+			saved = false
+		}
+		jr.finish(saved)
+	}()
 
 	moved := []string{}
 	var renamed []map[string]string
@@ -258,7 +263,8 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 			errs = append(errs, map[string]string{"path": src, "error": journalWriteError(jerr).Error()})
 			continue
 		}
-		sess.track = &fileTrack{j: jr, src: src, destShare: destShare, destCanon: destCanon, left: left}
+		track := &fileTrack{j: jr, src: src, destShare: destShare, destCanon: destCanon, left: left}
+		sess.track = track
 		// Announce the file BEFORE working on it: the whole point is to name
 		// what is currently taking the time, and a large cross-volume copy
 		// sits on this iteration for minutes. note lets the per-file step say
@@ -319,7 +325,7 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 		// copied on every change, and nothing reads this batch's own records
 		// before then — its vetting was settled before the first file.
 		allLanded = append(allLanded, landed...)
-		dl := journalLine{Done: src, Moved: err == nil, MoveOut: landed, Gone: left, Dirs: leftDirs}
+		dl := journalLine{Done: src, Moved: err == nil, MoveOut: landed, Gone: left, Dirs: leftDirs, Check: track.noted}
 		if err != nil {
 			dl.Err = err.Error()
 		}

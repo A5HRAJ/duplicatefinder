@@ -97,10 +97,12 @@ func (s *Server) saveTidyLocked() error {
 	})
 }
 
-// addTidy notes things left behind, once each.
-func (s *Server) addTidy(items ...tidyItem) {
+// addTidy notes things left behind, once each. A list that could not be
+// saved is returned as an error: the note then lives only in memory, and the
+// caller keeps the journal that holds it, so a restart still knows.
+func (s *Server) addTidy(items ...tidyItem) error {
 	if len(items) == 0 {
-		return
+		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -116,7 +118,9 @@ func (s *Server) addTidy(items ...tidyItem) {
 	}
 	if err := s.saveTidyLocked(); err != nil {
 		log.Printf("tidy list not saved: %v", err)
+		return err
 	}
+	return nil
 }
 
 // batchLeft collects, over one batch, the staging folders it made and the
@@ -131,8 +135,9 @@ type stagingLeft struct{ share, fs string }
 
 // noteLeftovers is the end of a batch: the staging folders it made that are
 // still there are noted, and so is every original it left under its hidden
-// name.
-func (s *Server) noteLeftovers(b *batchLeft) {
+// name. An error means the note could not be saved, and the batch's journal
+// must stay.
+func (s *Server) noteLeftovers(b *batchLeft) error {
 	var items []tidyItem
 	for _, st := range b.staging {
 		if stagingRemains(st.fs) {
@@ -140,18 +145,28 @@ func (s *Server) noteLeftovers(b *batchLeft) {
 		}
 	}
 	items = append(items, b.retired...)
-	s.addTidy(items...)
+	return s.addTidy(items...)
 }
 
 // stagingRemains reports whether a staging folder (canonical path) may still
-// be there: it is, or not even the folder it was made in can be seen — its
-// disk is away, and the folder may come back with it.
+// be there: it is, or its disk may be away and bring it back. A disk is
+// taken to be away when the folder the staging folder was made in cannot be
+// read or holds nothing at all: an unplugged USB disk leaves its mount point
+// behind as an empty folder, so a staging folder made at the top of its
+// shared folder has an empty folder above it while the disk is away. An
+// empty destination with its disk present is only noted needlessly, and the
+// next tidy-up settles that note.
 func stagingRemains(fsPath string) bool {
 	if _, err := os.Lstat(fsPath); err == nil {
 		return true
 	}
-	_, perr := os.Lstat(filepath.Dir(fsPath))
-	return perr != nil
+	d, err := os.Open(filepath.Dir(fsPath))
+	if err != nil {
+		return true
+	}
+	defer d.Close()
+	names, _ := d.Readdirnames(1)
+	return len(names) == 0
 }
 
 // tidyUp settles everything on the list. Called with a DSM session at the
@@ -224,13 +239,7 @@ func (s *Server) tidyUp(sess *fsSession) {
 // refuses a folder that is not empty.
 //
 // A folder File Station cannot find is settled once its disk is known to be
-// there: a disk that was unplugged mid-move brings its staging folder back
-// when it is plugged in again, so while neither the folder nor the one it was
-// made in can be seen, the shared folder decides. DSM drops a USB disk's
-// shared folder while the disk is away; once File Station lists it again,
-// a staging folder still missing is gone for good — on a DS124, an exFAT
-// disk unplugged mid-move came back without the destination folder itself,
-// made moments before and never written out.
+// there (goneForGood).
 func tidyStaging(sess *fsSession, it tidyItem) bool {
 	share := it.Staging
 	there, _, err := sess.statShare(share)
@@ -238,12 +247,7 @@ func tidyStaging(sess *fsSession, it tidyItem) bool {
 		return false // its disk may be away; try again next time
 	}
 	if !there {
-		if it.StagingFS == "" || !stagingRemains(it.StagingFS) {
-			return true
-		}
-		root := shareTop(share)
-		back, _, rerr := sess.statShare(root)
-		return root != "" && rerr == nil && back
+		return goneForGood(sess, share)
 	}
 	empty, err := sess.folderIsEmpty(share)
 	if err != nil {
@@ -259,6 +263,25 @@ func tidyStaging(sess *fsSession, it tidyItem) bool {
 	}
 	log.Printf("removed the empty staging folder %s left by an earlier move", share)
 	return true
+}
+
+// goneForGood reports whether an entry File Station cannot find (share-space)
+// is gone for good rather than on a disk that is away. File Station answers
+// "not found" for everything on an unplugged USB disk, and the disk brings
+// its entries back when it is plugged in again; DSM drops a USB disk's
+// shared folder while the disk is away, so the shared folder decides. Once
+// File Station lists it again, an entry still missing is gone — on a DS124,
+// an exFAT disk unplugged mid-move came back without a folder made moments
+// before and never written out. Neither the folder above the entry nor the
+// disk's mount point can tell: an unplugged USB disk leaves its mount point
+// behind as an empty folder.
+func goneForGood(sess *fsSession, share string) bool {
+	root := shareTop(share)
+	if root == "" {
+		return true // names no shared folder: nothing can bring it back
+	}
+	back, _, err := sess.statShare(root)
+	return err == nil && back
 }
 
 // shareTop is the shared folder a share-space path lies in, "/usbshare1" for
@@ -293,9 +316,19 @@ func (s *Server) tidyRetired(sess *fsSession, it tidyItem) (done, removed, isDir
 		return false, false, false // its disk may be away; try again next time
 	}
 	if !there {
-		return true, false, false
+		// Deleted or put back already — or on a disk that is away, and back
+		// with it later.
+		return goneForGood(sess, it.Retired), false, false
 	}
-	same, isDir := sameContent(it.RetiredFS, it.Copy)
+	same, isDir, still := sameContent(it.RetiredFS, it.Copy)
+	// The copy that matched is forced onto its disk before the original goes,
+	// as during a move: it was when the move placed it, but the file at that
+	// path now may be another one, written moments ago and still only in the
+	// NAS's memory. And the original must still hold what was compared: a
+	// program that had it open could have written to it meanwhile.
+	if same && (settleOnDisk(it.Copy) != nil || !still()) {
+		same = false
+	}
 	if same {
 		var derr error
 		if isDir {
@@ -313,7 +346,11 @@ func (s *Server) tidyRetired(sess *fsSession, it tidyItem) (done, removed, isDir
 	}
 	if rerr := sess.rename(it.Retired, filepath.Base(it.OrigShare)); rerr == nil {
 		log.Printf("put back the original %s of an interrupted move: its copy at %s could not be confirmed to match it", it.OrigShare, it.Copy)
-		s.amendReport(it, false, "Duplicate Finder stopped while finishing this move. The original was later put back in its folder, because the copy at the destination could not be confirmed to match it — both copies now exist; delete one once you have checked them")
+		msg := "Duplicate Finder stopped while finishing this move. The original was later put back in its folder, because the copy at the destination could not be confirmed to match it — both copies now exist; delete one once you have checked them"
+		if _, cerr := os.Lstat(it.Copy); errors.Is(cerr, os.ErrNotExist) {
+			msg = "Duplicate Finder stopped while finishing this move. The original was later put back in its folder, because its copy is no longer at the destination — the original is the only copy"
+		}
+		s.amendReport(it, false, msg)
 		return true, false, false
 	}
 	s.amendReport(it, false, fmt.Sprintf("Duplicate Finder stopped while finishing this move, and the original could not be put back under its own name: it is at %s — rename it back, or delete it once you have checked the copy", it.Retired))
@@ -322,33 +359,49 @@ func (s *Server) tidyRetired(sess *fsSession, it tidyItem) (done, removed, isDir
 
 // sameContent reports whether the entries at a and b hold the same content —
 // a file's bytes, or a folder's every entry and their bytes — and whether a
-// is a folder. Anything unreadable is not the same.
-func sameContent(a, b string) (same, isDir bool) {
+// is a folder. Anything unreadable is not the same. still reports, when
+// called later, whether a is still what was compared: the same size and
+// modified time, to the nanosecond, for a file and for every entry of a
+// folder.
+func sameContent(a, b string) (same, isDir bool, still func() bool) {
+	never := func() bool { return false }
 	fa, err := os.Lstat(a)
 	if err != nil {
-		return false, false
+		return false, false, never
 	}
 	fb, err := os.Lstat(b)
 	if err != nil || fa.IsDir() != fb.IsDir() {
-		return false, fa.IsDir()
+		return false, fa.IsDir(), never
 	}
 	if fa.IsDir() {
 		ma, err := takeManifest(a, true)
 		if err != nil {
-			return false, true
+			return false, true, never
 		}
 		mb, err := takeManifest(b, true)
-		return err == nil && copyMatches(ma, mb), true
+		if err != nil || !copyMatches(ma, mb) {
+			return false, true, never
+		}
+		return true, true, func() bool {
+			now, err := takeManifest(a, false)
+			return err == nil && unchanged(ma, now)
+		}
 	}
 	if !fa.Mode().IsRegular() || !fb.Mode().IsRegular() || fa.Size() != fb.Size() {
-		return false, false
+		return false, false, never
 	}
 	ha, err := verifyRead(a)
 	if err != nil {
-		return false, false
+		return false, false, never
 	}
 	hb, err := verifyRead(b)
-	return err == nil && ha == hb, false
+	if err != nil || ha != hb {
+		return false, false, never
+	}
+	return true, false, func() bool {
+		now, err := os.Lstat(a)
+		return err == nil && now.Mode().IsRegular() && now.Size() == fa.Size() && now.ModTime().Equal(fa.ModTime())
+	}
 }
 
 // amendReport updates what the latest move report says about the entry,
