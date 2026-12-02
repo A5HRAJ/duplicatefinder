@@ -173,8 +173,14 @@ func TestHiddenOriginalIsPutBackWhenItsCopyDoesNotMatch(t *testing.T) {
 					t.Error("the copy must be untouched")
 				}
 			}
-			if msg := reportError(s.lastMove, src); !strings.Contains(msg, "both copies now exist") {
-				t.Errorf("the report must say the original was put back, got %q", msg)
+			// Only when there IS a copy does the report speak of two: told to
+			// "delete one", a user could otherwise delete the only one.
+			msg := reportError(s.lastMove, src)
+			if tc.copy != nil && !strings.Contains(msg, "both copies now exist") {
+				t.Errorf("the report must say the original was put back beside its copy, got %q", msg)
+			}
+			if tc.copy == nil && (strings.Contains(msg, "both copies") || !strings.Contains(msg, "the only copy")) {
+				t.Errorf("the report must say the original is the only copy, got %q", msg)
 			}
 			if len(s.tidy) != 0 {
 				t.Errorf("the note must be gone: %+v", s.tidy)
@@ -463,5 +469,228 @@ func TestADeleteIsBelievedOnlyOnceItsTargetIsGone(t *testing.T) {
 	s.tidyUp(sess)
 	if _, err := os.Lstat(stg); !os.IsNotExist(err) || len(s.tidy) != 0 {
 		t.Errorf("removed once the disk lets it: %v %+v", err, s.tidy)
+	}
+}
+
+// writeHiddenOriginal sets up an original left under its hidden name with its
+// copy at the destination, as a batch stopped between the two leaves them,
+// and the server that will tidy it.
+func writeHiddenOriginal(t *testing.T, f *moveVerifyFake, body, copyBody []byte) (s *Server, src, hidden, cp string) {
+	t.Helper()
+	dir := t.TempDir()
+	os.Mkdir(filepath.Join(f.root, "dest"), 0o755)
+	src = filepath.Join(f.root, "a.bin")
+	hidden = filepath.Join(f.root, ".dupfinder-del-1")
+	cp = filepath.Join(f.root, "dest", "a.bin")
+	os.WriteFile(hidden, body, 0o644)
+	os.WriteFile(cp, copyBody, 0o644)
+	writeRetireJournal(t, dir, src, "/Backups/.dupfinder-del-1", hidden, "/Backups/a.bin", cp)
+	s = reload(dir)
+	s.loadTidy()
+	s.replayMoveJournal()
+	return s, src, hidden, cp
+}
+
+// The copy a hidden original matched is forced onto its disk before the
+// original is deleted, as during a move: the file at the copy's path may be
+// a newer one, still only in the NAS's memory. One that cannot be saved puts
+// the original back.
+func TestTidySavesTheCopyToDiskBeforeDeletingTheOriginal(t *testing.T) {
+	body := bytes.Repeat([]byte{0x42}, 80*1024)
+	t.Run("saved first", func(t *testing.T) {
+		f, sess := newMoveVerifyFake(t)
+		s, _, hidden, cp := writeHiddenOriginal(t, f, body, body)
+		var settled []string
+		old := settleOnDisk
+		settleOnDisk = func(p string) error {
+			if _, err := os.Lstat(hidden); err != nil {
+				t.Errorf("the copy was saved only after the original was deleted")
+			}
+			settled = append(settled, p)
+			return nil
+		}
+		defer func() { settleOnDisk = old }()
+		s.tidyUp(sess)
+		if len(settled) != 1 || settled[0] != cp {
+			t.Errorf("the copy must be saved to disk, got %v", settled)
+		}
+		if _, err := os.Lstat(hidden); !os.IsNotExist(err) {
+			t.Errorf("the original must then be deleted: %v", err)
+		}
+	})
+	t.Run("cannot be saved", func(t *testing.T) {
+		f, sess := newMoveVerifyFake(t)
+		s, src, hidden, _ := writeHiddenOriginal(t, f, body, body)
+		old := settleOnDisk
+		settleOnDisk = func(string) error { return errors.New("input/output error") }
+		defer func() { settleOnDisk = old }()
+		s.tidyUp(sess)
+		if got, err := os.ReadFile(src); err != nil || !bytes.Equal(got, body) {
+			t.Fatalf("the original must be put back whole: %v", err)
+		}
+		if _, err := os.Lstat(hidden); !os.IsNotExist(err) {
+			t.Errorf("the hidden name must be gone: %v", err)
+		}
+	})
+}
+
+// An original written to after it was compared — by a program that still had
+// it open — is not deleted: the comparison no longer speaks for it.
+func TestTidyKeepsAnOriginalThatChangedAfterTheComparison(t *testing.T) {
+	body := bytes.Repeat([]byte{0x42}, 80*1024)
+	for _, folder := range []bool{false, true} {
+		f, sess := newMoveVerifyFake(t)
+		var s *Server
+		var src, hidden string
+		var changed string
+		if folder {
+			dir := t.TempDir()
+			src = filepath.Join(f.root, "junk")
+			hidden = filepath.Join(f.root, ".dupfinder-del-1")
+			cp := filepath.Join(f.root, "dest", "junk")
+			for _, d := range []string{hidden, cp} {
+				os.MkdirAll(d, 0o755)
+				os.WriteFile(filepath.Join(d, "x.tmp"), body, 0o644)
+			}
+			changed = filepath.Join(hidden, "x.tmp")
+			writeRetireJournal(t, dir, src, "/Backups/.dupfinder-del-1", hidden, "/Backups/junk", cp)
+			s = reload(dir)
+			s.loadTidy()
+			s.replayMoveJournal()
+		} else {
+			s, src, hidden, _ = writeHiddenOriginal(t, f, body, body)
+			changed = hidden
+		}
+		old := settleOnDisk
+		settleOnDisk = func(string) error {
+			// Between the comparison and the delete: same size, newer bytes.
+			later := bytes.Repeat([]byte{0x99}, len(body))
+			if err := os.WriteFile(changed, later, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			fi, _ := os.Lstat(changed)
+			os.Chtimes(changed, fi.ModTime(), fi.ModTime().Add(1500*1e6))
+			return nil
+		}
+		s.tidyUp(sess)
+		settleOnDisk = old
+		if _, err := os.Lstat(src); err != nil {
+			t.Errorf("folder=%v: the changed original must be put back, not deleted: %v", folder, err)
+		}
+		if _, err := os.Lstat(hidden); !os.IsNotExist(err) {
+			t.Errorf("folder=%v: the hidden name must be gone: %v", folder, err)
+		}
+	}
+}
+
+// A hidden original on a disk that is away — a USB disk the move came from,
+// unplugged before the next scan — stays noted until the disk is back, and is
+// settled then. File Station finds nothing on an absent disk, which must not
+// read as "already deleted".
+func TestHiddenOriginalOnAnUnpluggedDiskIsSettledWhenItComesBack(t *testing.T) {
+	body := bytes.Repeat([]byte{0x42}, 80*1024)
+	f, sess := newMoveVerifyFake(t)
+	s, _, hidden, cp := writeHiddenOriginal(t, f, body, body)
+	f.away = true
+	s.tidyUp(sess)
+	if len(s.tidy) != 1 {
+		t.Fatalf("the note must stay while the disk is away: %+v", s.tidy)
+	}
+	s = reload(s.varDir)
+	s.loadTidy()
+	if len(s.tidy) != 1 {
+		t.Fatalf("the note must survive a restart: %+v", s.tidy)
+	}
+	f.away = false
+	s.tidyUp(sess)
+	if _, err := os.Lstat(hidden); !os.IsNotExist(err) {
+		t.Errorf("once the disk is back the original must be settled: %v", err)
+	}
+	if got, _ := os.ReadFile(cp); !bytes.Equal(got, body) {
+		t.Error("the copy must be whole")
+	}
+	if len(s.tidy) != 0 {
+		t.Errorf("settled: %+v", s.tidy)
+	}
+}
+
+// Only a FOLDER named @eaDir is DSM's thumbnail cache; a file of that name is
+// compared like any other, so a hidden folder holding one its copy lacks is
+// put back, not deleted.
+func TestAFileNamedEaDirIsComparedLikeAnyOther(t *testing.T) {
+	f, sess := newMoveVerifyFake(t)
+	dir := t.TempDir()
+	hidden := filepath.Join(f.root, ".dupfinder-del-1")
+	cp := filepath.Join(f.root, "dest", "junk")
+	for _, d := range []string{hidden, cp} {
+		os.MkdirAll(d, 0o755)
+		os.WriteFile(filepath.Join(d, "x.tmp"), []byte("tmp bytes"), 0o644)
+	}
+	os.WriteFile(filepath.Join(hidden, "@eaDir"), []byte("not a cache"), 0o644)
+	src := filepath.Join(f.root, "junk")
+	writeRetireJournal(t, dir, src, "/Backups/.dupfinder-del-1", hidden, "/Backups/junk", cp)
+	s := reload(dir)
+	s.loadTidy()
+	s.replayMoveJournal()
+	s.tidyUp(sess)
+	if b, err := os.ReadFile(filepath.Join(src, "@eaDir")); err != nil || string(b) != "not a cache" {
+		t.Fatalf("the folder must be put back with its file: %v", err)
+	}
+	m, err := takeManifest(src, false)
+	if err != nil || m["@eaDir"].typ.IsDir() || len(m) != 2 {
+		t.Errorf("a file named @eaDir is an entry of the manifest: %+v %v", m, err)
+	}
+}
+
+// A note that cannot be saved keeps the journal that holds it, so a restart
+// still knows; it is noted once the list can be written.
+func TestJournalStaysWhenTheTidyListCannotBeSaved(t *testing.T) {
+	body := bytes.Repeat([]byte{0x42}, 1024)
+	f, _ := newMoveVerifyFake(t)
+	dir := t.TempDir()
+	os.Mkdir(filepath.Join(f.root, "dest"), 0o755)
+	src := filepath.Join(f.root, "a.bin")
+	hidden := filepath.Join(f.root, ".dupfinder-del-1")
+	cp := filepath.Join(f.root, "dest", "a.bin")
+	os.WriteFile(hidden, body, 0o644)
+	os.WriteFile(cp, body, 0o644)
+	writeRetireJournal(t, dir, src, "/Backups/.dupfinder-del-1", hidden, "/Backups/a.bin", cp)
+	// tidy.json cannot be written: a folder sits where it would go.
+	block := filepath.Join(dir, tidyFile)
+	os.Mkdir(block, 0o755)
+	os.WriteFile(filepath.Join(block, "x"), nil, 0o644)
+
+	s := reload(dir)
+	s.loadTidy()
+	s.replayMoveJournal()
+	if _, err := os.Stat(filepath.Join(dir, journalFile)); err != nil {
+		t.Fatalf("the journal must stay while its note cannot be saved: %v", err)
+	}
+	if err := s.noteLeftovers(&batchLeft{retired: []tidyItem{{Retired: "/Backups/.x", RetiredFS: "/x"}}}); err == nil {
+		t.Error("a batch must learn that its note was not saved")
+	}
+
+	os.RemoveAll(block)
+	s = reload(dir)
+	s.loadTidy()
+	s.replayMoveJournal()
+	if len(s.tidy) != 1 || s.tidy[0].Retired != "/Backups/.dupfinder-del-1" {
+		t.Fatalf("the next start must note it: %+v", s.tidy)
+	}
+	if _, err := os.Stat(filepath.Join(dir, journalFile)); !os.IsNotExist(err) {
+		t.Errorf("once noted, the journal goes: %v", err)
+	}
+}
+
+// An unplugged USB disk leaves its mount point behind as an empty folder: a
+// staging folder made at the top of the disk's shared folder may come back.
+func TestStagingFolderUnderAnEmptyMountPointMayRemain(t *testing.T) {
+	mount := t.TempDir()
+	if !stagingRemains(filepath.Join(mount, ".dupfinder-tmp-1")) {
+		t.Error("an empty folder above it may be an absent disk's mount point")
+	}
+	os.WriteFile(filepath.Join(mount, "a"), nil, 0o644)
+	if stagingRemains(filepath.Join(mount, ".dupfinder-tmp-1")) {
+		t.Error("a folder above it holding entries is a disk that is there")
 	}
 }

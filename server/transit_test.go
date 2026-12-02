@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -635,5 +636,117 @@ func TestTwoFoldersOnOneFilesystemDoNotCross(t *testing.T) {
 	os.Mkdir(b, 0o755)
 	if crossesFS(a, b) || crossesFS(a, a) {
 		t.Fatal("two folders on one filesystem were taken for two filesystems")
+	}
+}
+
+// A copy that is not going to be used is discarded with its staging folder
+// only while that folder holds nothing but the copy: something another
+// program put there may exist nowhere else.
+func TestDiscardedCopyLeavesAStagingFolderHoldingAnythingElse(t *testing.T) {
+	forceTransit(t)
+	f, sess := newMoveVerifyFake(t)
+	os.Mkdir(filepath.Join(f.root, "dest"), 0o755)
+	p, want, body := mkMoveFile(t, f, "a.bin")
+	var foreign string
+	f.afterCopy = func(dest string) {
+		foreign = filepath.Join(filepath.Dir(dest), "someone-elses.bin")
+		os.WriteFile(foreign, []byte("only copy"), 0o644)
+	}
+	old := settleOnDisk
+	settleOnDisk = func(string) error { return errors.New("input/output error") }
+	defer func() { settleOnDisk = old }()
+	_, err := execMoveFSAt(sess, p, p, "/Backups/dest", filepath.Join(f.root, "dest"),
+		[]entIdent{want}, nil, true, nil)
+	if err == nil || !strings.Contains(err.Error(), "left as it is") {
+		t.Fatalf("want the staging folder reported as left, got %v", err)
+	}
+	if b, rerr := os.ReadFile(foreign); rerr != nil || string(b) != "only copy" {
+		t.Errorf("what another program put in the staging folder must stay: %v", rerr)
+	}
+	if got, _ := os.ReadFile(p); !bytes.Equal(got, body) {
+		t.Error("the original must be untouched")
+	}
+	if f.recursiveDeletes != 0 {
+		t.Errorf("nothing may be deleted recursively here, got %d", f.recursiveDeletes)
+	}
+
+	// Without the stranger, the unused copy goes with its folder as before.
+	f2, sess2 := newMoveVerifyFake(t)
+	os.Mkdir(filepath.Join(f2.root, "dest"), 0o755)
+	p2, want2, _ := mkMoveFile(t, f2, "a.bin")
+	if _, err := execMoveFSAt(sess2, p2, p2, "/Backups/dest", filepath.Join(f2.root, "dest"),
+		[]entIdent{want2}, nil, true, nil); err == nil || strings.Contains(err.Error(), "left") {
+		t.Fatalf("want a plain refusal, got %v", err)
+	}
+	if got := leftovers(t, f2.root); len(got) != 0 {
+		t.Errorf("the staging folder holding only the copy must be removed: %v", got)
+	}
+}
+
+// When File Station's answers are lost while the original is being retired,
+// what happened cannot be told — the original may sit under its hidden name
+// whatever the result says — so it is noted for the next move or scan, which
+// finds it and finishes the move.
+func TestRetirementWithLostAnswersIsNotedForTidying(t *testing.T) {
+	// The faults are switched off through healed, never by changing the
+	// fake: its handler may still be finishing a dropped reply.
+	var healed atomic.Bool
+	hiddenPath := func(p string) bool { return !healed.Load() && strings.Contains(p, ".dupfinder-del-") }
+	for _, tc := range []struct {
+		name  string
+		setup func(f *moveVerifyFake)
+		moved bool
+	}{
+		{"rename done, answer and lookup lost", func(f *moveVerifyFake) {
+			f.lostRename = func(_, name string) bool { return !healed.Load() && strings.HasPrefix(name, ".dupfinder-del-") }
+			f.loseInfo = hiddenPath
+		}, false},
+		{"delete said done but was not, lookup lost", func(f *moveVerifyFake) {
+			var lose atomic.Bool
+			f.onDelete = func(p string) bool {
+				if hiddenPath(p) {
+					lose.Store(true)
+				}
+				return true
+			}
+			f.falseDelete = hiddenPath
+			f.loseInfo = func(p string) bool { return lose.Load() && hiddenPath(p) }
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			forceTransit(t)
+			healed.Store(false)
+			f, sess := newMoveVerifyFake(t)
+			dir := t.TempDir()
+			os.Mkdir(filepath.Join(f.root, "dest"), 0o755)
+			p, want, body := mkMoveFile(t, f, "a.bin")
+			tracked(t, f, sess, dir, p)
+			left := &batchLeft{reportID: "m1"}
+			sess.track.left = left
+			tc.setup(f)
+			_, err := execMoveFSAt(sess, p, p, "/Backups/dest", filepath.Join(f.root, "dest"),
+				[]entIdent{want}, nil, true, nil)
+			if (err == nil) != tc.moved {
+				t.Fatalf("moved=%v expected, got %v", tc.moved, err)
+			}
+			if len(leftovers(t, f.root)) != 1 {
+				t.Fatalf("the setup must leave the original hidden: %v", leftovers(t, f.root))
+			}
+			if len(left.retired) != 1 || !sess.track.noted {
+				t.Fatalf("an original whose fate is unknown must be noted: %+v", left.retired)
+			}
+			healed.Store(true)
+			s := &Server{varDir: dir, results: map[string]*toolResult{}}
+			if err := s.noteLeftovers(left); err != nil {
+				t.Fatal(err)
+			}
+			s.tidyUp(sess)
+			if got := leftovers(t, f.root); len(got) != 0 {
+				t.Errorf("the next move or scan must finish it: %v", got)
+			}
+			if got, _ := os.ReadFile(filepath.Join(f.root, "dest", "a.bin")); !bytes.Equal(got, body) {
+				t.Error("the copy must be whole")
+			}
+		})
 	}
 }

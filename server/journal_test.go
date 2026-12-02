@@ -251,3 +251,32 @@ func TestReplayNamesTheHoldingFolderOfAFileCutShortOnItsLastHop(t *testing.T) {
 		t.Fatalf("the report does not name both places the file can be: %q", e)
 	}
 }
+
+// An entry that moved but whose original could not be confirmed deleted is
+// noted again by a replay, like one that did not move.
+func TestReplayNotesAnOriginalMarkedForChecking(t *testing.T) {
+	dir := t.TempDir()
+	j, err := openJournal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range []journalLine{
+		{Begin: &journalBegin{ID: "m1", Files: []string{"/v/a", "/v/b"}}},
+		{Start: "/v/a"},
+		{Retire: "/v/.dupfinder-del-1", Where: "/s/.dupfinder-del-1", Orig: "/s/a", Copy: "/d/a"},
+		{Done: "/v/a", Moved: true, Check: true},
+		{Start: "/v/b"},
+		{Retire: "/v/.dupfinder-del-2", Where: "/s/.dupfinder-del-2", Orig: "/s/b", Copy: "/d/b"},
+		{Done: "/v/b", Moved: true},
+		{End: true},
+	} {
+		j.write(l, true)
+	}
+	j.f.Close()
+	s := reload(dir)
+	s.loadTidy()
+	s.replayMoveJournal()
+	if len(s.tidy) != 1 || s.tidy[0].Retired != "/s/.dupfinder-del-1" {
+		t.Errorf("only the entry marked for checking is noted: %+v", s.tidy)
+	}
+}

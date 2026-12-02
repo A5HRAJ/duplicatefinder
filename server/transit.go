@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -84,9 +85,9 @@ type manifest map[string]manEnt
 // refused rather than half-checked.
 const maxManifest = 10000
 
-// takeManifest reads every entry of dir at every depth except @eaDir —
+// takeManifest reads every entry of dir at every depth except @eaDir folders —
 // Synology's thumbnail cache, regenerated on demand and not reliably carried
-// by a copy — with each regular file's content hash when hashed is set. A
+// by a copy; anything else of that name is an entry like any other — with each regular file's content hash when hashed is set. A
 // folder inside is recorded and then read in turn, so a copy must reproduce
 // every level, and an original whose folders gained or lost anything since
 // no longer matches. Symlinks are recorded, never followed. Each folder is
@@ -118,7 +119,7 @@ func readManifestDir(dir, rel string, hashed bool, m manifest) ([]string, error)
 	for {
 		ents, rerr := d.ReadDir(256)
 		for _, e := range ents {
-			if e.Name() == "@eaDir" {
+			if e.Name() == "@eaDir" && e.IsDir() {
 				continue
 			}
 			if len(m) >= maxManifest {
@@ -302,6 +303,7 @@ func transitViaFS(s *fsSession, cp, srcShare, outShare, outFS string, want entId
 		}
 	}
 	base := filepath.Base(srcShare)
+	origBase := base
 	tmp, err := hiddenName(".dupfinder-tmp-")
 	if err != nil {
 		return "", err
@@ -318,7 +320,7 @@ func transitViaFS(s *fsSession, cp, srcShare, outShare, outFS string, want entId
 	}
 	say(" — copying")
 	if err := s.copyOnce(srcShare, tmpShare); err != nil {
-		return "", s.discardCopy(tmpShare, srcShare, want, untouched("File Station could not copy it to the destination ("+err.Error()+")"))
+		return "", s.discardCopy(tmpShare, srcShare, origBase, want, untouched("File Station could not copy it to the destination ("+err.Error()+")"))
 	}
 	if ref.readBack {
 		say(" — verifying the copy")
@@ -329,7 +331,7 @@ func transitViaFS(s *fsSession, cp, srcShare, outShare, outFS string, want entId
 	if _, lerr := os.Lstat(filepath.Join(tmpFS, base)); lerr != nil {
 		got, there, serr := s.stagedName(tmpShare, base)
 		if serr != nil || !there {
-			return "", s.discardCopy(tmpShare, srcShare, want, untouched("File Station reported the copy finished, but it could not be found at the destination"))
+			return "", s.discardCopy(tmpShare, srcShare, origBase, want, untouched("File Station reported the copy finished, but it could not be found at the destination"))
 		}
 		base = got
 	}
@@ -339,21 +341,21 @@ func transitViaFS(s *fsSession, cp, srcShare, outShare, outFS string, want entId
 	case ref.isDir:
 		got, merr := takeManifest(staged, true)
 		if merr != nil {
-			return "", s.discardCopy(tmpShare, srcShare, want, untouched(readBackFailure(merr)))
+			return "", s.discardCopy(tmpShare, srcShare, origBase, want, untouched(readBackFailure(merr)))
 		}
 		if !copyMatches(ref.man, got) {
 			if n := renamedInside(ref.man, got); n != "" {
-				return "", s.discardCopy(tmpShare, srcShare, want, untouched("the destination cannot store every name inside this folder as it is (File Station renamed "+strconv.Quote(n)+"), so the copy was discarded"))
+				return "", s.discardCopy(tmpShare, srcShare, origBase, want, untouched("the destination cannot store every name inside this folder as it is (File Station renamed "+strconv.Quote(n)+"), so the copy was discarded"))
 			}
-			return "", s.discardCopy(tmpShare, srcShare, want, untouched("the copy at the destination does not match the original — the data was damaged in transit"))
+			return "", s.discardCopy(tmpShare, srcShare, origBase, want, untouched("the copy at the destination does not match the original — the data was damaged in transit"))
 		}
 	default:
 		h, herr := verifyRead(staged)
 		if herr != nil {
-			return "", s.discardCopy(tmpShare, srcShare, want, untouched(readBackFailure(herr)))
+			return "", s.discardCopy(tmpShare, srcShare, origBase, want, untouched(readBackFailure(herr)))
 		}
 		if h != ref.hash {
-			return "", s.discardCopy(tmpShare, srcShare, want, untouched("the copy at the destination does not match the original — the data was damaged in transit"))
+			return "", s.discardCopy(tmpShare, srcShare, origBase, want, untouched("the copy at the destination does not match the original — the data was damaged in transit"))
 		}
 	}
 	// Forced onto its disk while it is still in the staging folder, so a copy
@@ -361,7 +363,7 @@ func transitViaFS(s *fsSession, cp, srcShare, outShare, outFS string, want entId
 	// that puts it in place is forced out after it.
 	say(" — saving the copy to disk")
 	if serr := settleOnDisk(staged); serr != nil {
-		return "", s.discardCopy(tmpShare, srcShare, want, untouched(settleFailure(serr)))
+		return "", s.discardCopy(tmpShare, srcShare, origBase, want, untouched(settleFailure(serr)))
 	}
 	say("")
 
@@ -378,7 +380,7 @@ func transitViaFS(s *fsSession, cp, srcShare, outShare, outFS string, want entId
 	if err != nil {
 		var pe parkedError
 		if errors.As(err, &pe) {
-			return "", s.discardCopy(tmpShare, srcShare, want, untouched("the verified copy could not be put in place ("+pe.cause.Error()+")"))
+			return "", s.discardCopy(tmpShare, srcShare, origBase, want, untouched("the verified copy could not be put in place ("+pe.cause.Error()+")"))
 		}
 		// The final hop's answer was lost and the copy is in neither place
 		// File Station was asked about. The original was never touched.
@@ -393,17 +395,55 @@ func transitViaFS(s *fsSession, cp, srcShare, outShare, outFS string, want entId
 
 // discardCopy removes a staging folder whose copy is not going to be used,
 // and returns why (the error to report). Only once the original is confirmed
-// still in place exactly as the scan recorded it: the staging folder then
-// holds nothing that exists nowhere else. Otherwise it is left — visible by
-// path in the report — because it may be the only copy there is.
-func (s *fsSession) discardCopy(tmpShare, srcShare string, want entIdent, why error) error {
-	if s.sourceIntact(srcShare, want) {
-		if derr := s.removeTree(tmpShare); derr == nil {
-			return why
-		}
-		return fmt.Errorf("%v (the unused copy could not be removed from %s)", why, tmpShare)
+// still in place exactly as the scan recorded it, and only while the staging
+// folder holds nothing but the copy (stagingHoldsOnlyCopy): it then holds
+// nothing that exists nowhere else. Otherwise it is left — visible by path
+// in the report — because it may hold the only copy of something.
+func (s *fsSession) discardCopy(tmpShare, srcShare, base string, want entIdent, why error) error {
+	if !s.sourceIntact(srcShare, want) {
+		return fmt.Errorf("%v (a copy was left in %s — the original could not be confirmed in place, so it was kept)", why, tmpShare)
 	}
-	return fmt.Errorf("%v (a copy was left in %s — the original could not be confirmed in place, so it was kept)", why, tmpShare)
+	if !s.stagingHoldsOnlyCopy(tmpShare, base) {
+		return fmt.Errorf("%v (the staging folder %s was left as it is: it holds something other than the copy, which may exist nowhere else)", why, tmpShare)
+	}
+	if derr := s.removeTree(tmpShare); derr == nil {
+		return why
+	}
+	return fmt.Errorf("%v (the unused copy could not be removed from %s)", why, tmpShare)
+}
+
+// stagingHoldsOnlyCopy reports whether a staging folder holds nothing but the
+// copy of base — under its own name or the one a destination that cannot
+// store it gives it (ownStagedName) — and DSM's own @eaDir thumbnail cache.
+// The folder is this request's, under a fresh random name, but nothing stops
+// another program writing into it meanwhile; what it put there must not be
+// deleted with the copy. A folder that cannot be listed holds unknowns.
+func (s *fsSession) stagingHoldsOnlyCopy(tmpShare, base string) bool {
+	var data struct {
+		Files []struct {
+			Name  string `json:"name"`
+			IsDir bool   `json:"isdir"`
+		} `json:"files"`
+		Total int `json:"total"`
+	}
+	if err := s.call("SYNO.FileStation.List", "list", url.Values{
+		"folder_path": {jsonQuote(tmpShare)},
+		"offset":      {"0"},
+		"limit":       {"10"},
+	}, &data); err != nil || data.Total > len(data.Files) {
+		return false
+	}
+	copies := 0
+	for _, f := range data.Files {
+		switch {
+		case f.Name == "@eaDir" && f.IsDir:
+		case ownStagedName(base, f.Name):
+			copies++
+		default:
+			return false
+		}
+	}
+	return copies <= 1
 }
 
 // retireOriginal removes the original once its verified copy is in place.
@@ -428,22 +468,30 @@ func (s *fsSession) retireOriginal(srcShare, cp, copyFS string, want entIdent, r
 	if jerr := s.track.retiring(it); jerr != nil {
 		return keptBoth("its record could not be written")
 	}
-	err = s.retireHidden(srcShare, qShare, qFS, want, ref)
+	sure, err := s.retireHidden(srcShare, qShare, qFS, want, ref)
+	// The next move or scan settles it (tidy.go) whenever the original may be
+	// left under its hidden name: it is, or File Station's answers were lost
+	// and it cannot be told. Settling one that is not there costs a lookup.
 	var mbe movedButError
-	if errors.As(err, &mbe) {
+	if errors.As(err, &mbe) || !sure {
 		s.track.stuck(it)
 	}
 	return err
 }
 
-// retireHidden is retireOriginal from the rename on.
-func (s *fsSession) retireHidden(srcShare, qShare, qFS string, want entIdent, ref transitRef) error {
+// retireHidden is retireOriginal from the rename on. sure is false when the
+// outcome rests on an answer that was lost: the original may be under its
+// hidden name although the error, or nil, says otherwise.
+func (s *fsSession) retireHidden(srcShare, qShare, qFS string, want entIdent, ref transitRef) (sure bool, err error) {
 	q := filepath.Base(qShare)
 	if rerr := s.rename(srcShare, q); rerr != nil {
 		// A lost answer may hide a rename that happened.
+		if !moveOutcomeUnknown(rerr) {
+			return true, keptBoth("File Station could not rename it (" + rerr.Error() + ")")
+		}
 		there, _, serr := s.statShare(qShare)
-		if !moveOutcomeUnknown(rerr) || serr != nil || !there {
-			return keptBoth("File Station could not rename it (" + rerr.Error() + ")")
+		if serr != nil || !there {
+			return serr == nil, keptBoth("File Station could not rename it (" + rerr.Error() + ")")
 		}
 	}
 	same := false
@@ -461,7 +509,7 @@ func (s *fsSession) retireHidden(srcShare, qShare, qFS string, want entIdent, re
 		same = merr == nil && unchanged(ref.man, now)
 	}
 	if !same {
-		return s.restoreOriginal(qShare, srcShare, "it changed while it was being moved")
+		return true, s.restoreOriginal(qShare, srcShare, "it changed while it was being moved")
 	}
 	var derr error
 	if ref.isDir {
@@ -471,19 +519,21 @@ func (s *fsSession) retireHidden(srcShare, qShare, qFS string, want entIdent, re
 	}
 	if derr != nil {
 		if there, _, serr := s.statShare(qShare); serr == nil && !there {
-			return nil // removed; only the answer was lost
+			return true, nil // removed; only the answer was lost
 		}
-		return s.restoreOriginal(qShare, srcShare, "File Station could not delete it ("+derr.Error()+")")
+		return true, s.restoreOriginal(qShare, srcShare, "File Station could not delete it ("+derr.Error()+")")
 	}
 	// DSM can answer that a delete succeeded when the disk refused it — seen
 	// on an exFAT disk unplugged mid-write, whose damaged folder the kernel
 	// would not remove. The original then sits, whole, under its hidden name
 	// beside a copy already saved: the next move or scan deletes it once the
-	// disk lets it (tidy.go).
-	if there, _, serr := s.statShare(qShare); serr == nil && there {
-		return movedButError{"copied and checked, but the original could not be deleted although File Station said it was — it is at " + qShare + " (the disk may need checking); Duplicate Finder tries again the next time you scan or move files"}
+	// disk lets it (tidy.go). When even the lookup fails, the delete is taken
+	// at its word and the next move or scan checks.
+	there, _, serr := s.statShare(qShare)
+	if serr == nil && there {
+		return true, movedButError{"copied and checked, but the original could not be deleted although File Station said it was — it is at " + qShare + " (the disk may need checking); Duplicate Finder tries again the next time you scan or move files"}
 	}
-	return nil
+	return serr == nil, nil
 }
 
 // restoreOriginal puts a retired original back under its own name after the
