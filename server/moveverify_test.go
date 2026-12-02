@@ -76,6 +76,15 @@ type moveVerifyFake struct {
 	// CopyMove writes half of each file there, leaves the source where it
 	// is, and answers with this error code.
 	fillDest int
+	// onRename and onDelete, when set, are asked first about each Rename or
+	// Delete (share-space); false fails it, as a File Station error would.
+	onRename func(path, name string) bool
+	onDelete func(path string) bool
+	// onCreate is told of each CreateFolder before it is made.
+	onCreate func(path, name string)
+	// falseDelete, when it returns true for a path, answers its Delete as
+	// done without deleting anything: DSM on a damaged disk.
+	falseDelete func(path string) bool
 }
 
 type fakeTask struct {
@@ -230,6 +239,9 @@ func newMoveVerifyFake(t *testing.T) (*moveVerifyFake, *fsSession) {
 			json.Unmarshal([]byte(r.FormValue("name")), &names)
 			for i := range dirs {
 				full := dirs[i] + "/" + names[i]
+				if f.onCreate != nil {
+					f.onCreate(dirs[i], names[i])
+				}
 				f.created = append(f.created, full)
 				if r.FormValue("force_parent") == "true" {
 					os.MkdirAll(f.real(full), 0o755)
@@ -347,6 +359,10 @@ func newMoveVerifyFake(t *testing.T) (*moveVerifyFake, *fsSession) {
 			json.Unmarshal([]byte(r.FormValue("path")), &ps)
 			json.Unmarshal([]byte(r.FormValue("name")), &ns)
 			for i := range ps {
+				if f.onRename != nil && !f.onRename(ps[i], ns[i]) {
+					fakeEnv(w, 900, nil)
+					return
+				}
 				os.Rename(f.real(ps[i]), filepath.Join(filepath.Dir(f.real(ps[i])), ns[i]))
 			}
 			fakeEnv(w, 0, nil)
@@ -361,6 +377,13 @@ func newMoveVerifyFake(t *testing.T) (*moveVerifyFake, *fsSession) {
 				f.recursiveDeletes++
 			}
 			for _, p := range dp {
+				if f.onDelete != nil && !f.onDelete(p) {
+					fakeEnv(w, 900, nil)
+					return
+				}
+				if f.falseDelete != nil && f.falseDelete(p) {
+					continue
+				}
 				// Real DSM semantics: recursive=false refuses a non-empty folder.
 				rm := os.RemoveAll
 				if r.FormValue("recursive") == "false" {

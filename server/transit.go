@@ -306,14 +306,14 @@ func transitViaFS(s *fsSession, cp, srcShare, outShare, outFS string, want entId
 	if err != nil {
 		return "", err
 	}
-	if err := s.createFolder(outShare, tmp, false); err != nil {
-		return "", err
-	}
 	tmpShare := outShare + "/" + tmp
 	tmpFS := filepath.Join(outFS, tmp)
-
+	// Journaled before it exists, so a stop right after it is made leaves no
+	// folder nothing knows about (tidy.go).
 	if err := s.track.staging(tmpShare); err != nil {
-		s.removeEmptyFolder(tmpShare)
+		return "", err
+	}
+	if err := s.createFolder(outShare, tmp, false); err != nil {
 		return "", err
 	}
 	say(" — copying")
@@ -388,7 +388,7 @@ func transitViaFS(s *fsSession, cp, srcShare, outShare, outFS string, want entId
 	if serr := settleOnDisk(filepath.Join(outFS, name)); serr != nil {
 		return name, keptBoth(settleFailure(serr))
 	}
-	return name, s.retireOriginal(srcShare, cp, want, ref)
+	return name, s.retireOriginal(srcShare, cp, filepath.Join(outFS, name), want, ref)
 }
 
 // discardCopy removes a staging folder whose copy is not going to be used,
@@ -413,13 +413,32 @@ func (s *fsSession) discardCopy(tmpShare, srcShare string, want entIdent, why er
 // re-checked: it must still be what was verified (a file: the scan's type,
 // size and modified time; a folder: the same, plus every entry unchanged).
 // Anything else puts it back under its own name and leaves both copies.
-func (s *fsSession) retireOriginal(srcShare, cp string, want entIdent, ref transitRef) error {
+//
+// The hidden name is journaled first, with where the copy is: a stop between
+// the rename and the delete leaves the original under that name, and the
+// next move or scan finishes the job (tidy.go). copyFS is the copy, placed.
+func (s *fsSession) retireOriginal(srcShare, cp, copyFS string, want entIdent, ref transitRef) error {
 	q, err := hiddenName(".dupfinder-del-")
 	if err != nil {
 		return keptBoth("a name to retire it under could not be made")
 	}
 	qShare := filepath.Dir(srcShare) + "/" + q
 	qFS := filepath.Join(filepath.Dir(cp), q)
+	it := tidyItem{Retired: qShare, RetiredFS: qFS, OrigShare: srcShare, Copy: copyFS}
+	if jerr := s.track.retiring(it); jerr != nil {
+		return keptBoth("its record could not be written")
+	}
+	err = s.retireHidden(srcShare, qShare, qFS, want, ref)
+	var mbe movedButError
+	if errors.As(err, &mbe) {
+		s.track.stuck(it)
+	}
+	return err
+}
+
+// retireHidden is retireOriginal from the rename on.
+func (s *fsSession) retireHidden(srcShare, qShare, qFS string, want entIdent, ref transitRef) error {
+	q := filepath.Base(qShare)
 	if rerr := s.rename(srcShare, q); rerr != nil {
 		// A lost answer may hide a rename that happened.
 		there, _, serr := s.statShare(qShare)
@@ -455,6 +474,14 @@ func (s *fsSession) retireOriginal(srcShare, cp string, want entIdent, ref trans
 			return nil // removed; only the answer was lost
 		}
 		return s.restoreOriginal(qShare, srcShare, "File Station could not delete it ("+derr.Error()+")")
+	}
+	// DSM can answer that a delete succeeded when the disk refused it — seen
+	// on an exFAT disk unplugged mid-write, whose damaged folder the kernel
+	// would not remove. The original then sits, whole, under its hidden name
+	// beside a copy already saved: the next move or scan deletes it once the
+	// disk lets it (tidy.go).
+	if there, _, serr := s.statShare(qShare); serr == nil && there {
+		return movedButError{"copied and checked, but the original could not be deleted although File Station said it was — it is at " + qShare + " (the disk may need checking); Duplicate Finder tries again the next time you scan or move files"}
 	}
 	return nil
 }

@@ -863,12 +863,13 @@ func moveViaFS(s *fsSession, srcShare, outShare string, want entIdent) (string, 
 		return "", err
 	}
 	tmp := ".dupfinder-tmp-" + hex.EncodeToString(buf)
-	if err := s.createFolder(outShare, tmp, false); err != nil {
+	tmpShare := outShare + "/" + tmp
+	// Journaled before it exists, so a stop right after it is made leaves no
+	// folder nothing knows about (tidy.go).
+	if err := s.track.staging(tmpShare); err != nil {
 		return "", err
 	}
-	tmpShare := outShare + "/" + tmp
-	if err := s.track.staging(tmpShare); err != nil {
-		s.removeEmptyFolder(tmpShare)
+	if err := s.createFolder(outShare, tmp, false); err != nil {
 		return "", err
 	}
 	if err := s.copyMoveOnce(srcShare, tmpShare); err != nil {

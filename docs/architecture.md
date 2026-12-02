@@ -292,6 +292,20 @@ a move whose answer was lost), the moved rows are pruned, and an interrupted
 report says what moved, what was in flight and where to look for it, and what
 was never reached. A file whose journal line cannot be written is not moved.
 
+Two things a move cut short can leave behind are tidied up by the app itself
+(`server/tidy.go`, listed in `var/tidy.json`): a hidden holding folder
+(`.dupfinder-tmp-…`), journaled before it is made, and an original under its
+hidden `.dupfinder-del-…` name, journaled with its copy's path before the
+rename. Both are settled at the start of the next move or scan, the first
+moment a DSM session is at hand and no move can run. An empty holding folder
+is removed (recursive=false); one holding anything is left, since the report
+names it. A hidden original is deleted only when it matches its copy byte for
+byte (a folder: every entry); anything else puts it back under its own name,
+and the latest report is updated if it is still that move's. A delete is
+believed only once its target is gone: DSM can answer that a delete succeeded
+when the disk refused it (an exFAT disk unplugged mid-write), and the item
+stays listed until the disk lets it go.
+
 `var/scan.interrupted` records a scan in flight: its tools, generation and
 normalized request. Found at daemon start it means the scan died, and the app
 offers **Resume** or **Start Over** at the next Scan click when the run

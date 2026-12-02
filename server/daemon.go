@@ -78,6 +78,9 @@ type Server struct {
 	// reportMu orders its replacements and their writes to disk.
 	lastMove *moveReport
 	reportMu sync.Mutex
+	// tidy lists what moves cut short left behind (tidy.go), settled at the
+	// start of the next move or scan. Under mu.
+	tidy []tidyItem
 	// stopping is set when the daemon has been asked to stop (SIGTERM from
 	// the package's stop script, DSM shutting down, a package upgrade). A
 	// move batch in progress finishes the file it is on, reports the rest as
@@ -324,6 +327,7 @@ func runDaemon(port int, varDir string) {
 	// so the UI can offer a resume.
 	s.loadState()
 	s.loadMoveReport()
+	s.loadTidy()
 	s.replayMoveJournal()
 	s.interrupted = s.loadMarker()
 	log.Printf("Duplicate Finder %s listening on %s", appVersion, addr)

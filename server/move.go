@@ -138,6 +138,10 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.endMove()
 
+	// What an earlier move cut short left behind is settled first, while
+	// this move holds the claim (tidy.go).
+	s.tidyUp(sess)
+
 	v := s.newMoveVet(req, sess)
 	// A reference folder is read-only in both directions: nothing leaves it,
 	// and nothing is moved INTO it either. A move that fills a master library
@@ -226,6 +230,11 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 	}
 	saved := false
 	defer func() { jr.finish(saved) }()
+	// What a file cut short leaves behind is noted for the next move or scan
+	// to tidy up (tidy.go). Registered after the journal's finish, so it runs
+	// first: once the journal is gone, this note is the only record.
+	left := &batchLeft{reportID: req.ID}
+	defer s.noteLeftovers(left)
 
 	moved := []string{}
 	var renamed []map[string]string
@@ -250,7 +259,7 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 			errs = append(errs, map[string]string{"path": src, "error": journalWriteError(jerr).Error()})
 			continue
 		}
-		sess.track = &fileTrack{j: jr, src: src, destShare: destShare, destCanon: destCanon}
+		sess.track = &fileTrack{j: jr, src: src, destShare: destShare, destCanon: destCanon, left: left}
 		// Announce the file BEFORE working on it: the whole point is to name
 		// what is currently taking the time, and a large cross-volume copy
 		// sits on this iteration for minutes. note lets the per-file step say

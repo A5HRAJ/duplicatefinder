@@ -27,7 +27,7 @@ import (
 const journalFile = "moves.journal"
 
 // journalLine is one line of the journal. Exactly one of Begin, Start, Ahead,
-// Staging, Placed, Done or End is set.
+// Staging, Placed, Retire, Done or End is set.
 type journalLine struct {
 	// Begin opens a batch: the request it serves.
 	Begin *journalBegin `json:"begin,omitempty"`
@@ -43,8 +43,17 @@ type journalLine struct {
 	// Placed is where the entry now is (canonical); what remains is
 	// verification or retiring the original.
 	Placed string `json:"placed,omitempty"`
-	// Where is the share-space form of Ahead, Staging or Placed — the path
-	// the user knows from File Station, for the report.
+	// Retire is the hidden name (canonical) the original is about to be
+	// renamed to before it is deleted, written before File Station is asked
+	// to rename it; Orig is the original's own path (share-space) and Copy
+	// its copy at the destination (canonical). A stop in between leaves the
+	// original under that name, and the next move or scan settles it
+	// (tidy.go).
+	Retire string `json:"retire,omitempty"`
+	Orig   string `json:"orig,omitempty"`
+	Copy   string `json:"copy,omitempty"`
+	// Where is the share-space form of Ahead, Staging, Placed or Retire —
+	// the path the user knows from File Station.
 	Where string `json:"where,omitempty"`
 	// Done ends an entry (as requested): whether it moved, its error, what it
 	// added to the move records, and the paths that left their place.
@@ -145,6 +154,9 @@ type fileTrack struct {
 	// destShare/destCanon map a share-space path under the destination onto
 	// its canonical filesystem path.
 	destShare, destCanon string
+	// left collects, for the whole batch, what may need tidying up after it
+	// (tidy.go); nil collects nothing.
+	left *batchLeft
 }
 
 func (t *fileTrack) fsPath(share string) string {
@@ -169,10 +181,37 @@ func (t *fileTrack) staging(share string) error {
 	if t == nil {
 		return nil
 	}
+	if t.left != nil {
+		t.left.staging = append(t.left.staging, stagingLeft{share: share, fs: t.fsPath(share)})
+	}
 	if err := t.j.write(journalLine{Staging: t.fsPath(share), Where: share}, true); err != nil {
 		return journalWriteError(err)
 	}
 	return nil
+}
+
+// retiring records that the original is about to be renamed to its hidden
+// name before it is deleted. A failure is returned, and the caller must not
+// rename it: a stop after the rename would leave an original nothing knows
+// to settle.
+func (t *fileTrack) retiring(it tidyItem) error {
+	if t == nil {
+		return nil
+	}
+	if err := t.j.write(journalLine{Retire: it.RetiredFS, Where: it.Retired, Orig: it.OrigShare, Copy: it.Copy}, true); err != nil {
+		return journalWriteError(err)
+	}
+	return nil
+}
+
+// stuck notes an original left under its hidden name: neither deleted nor
+// put back. The next move or scan settles it (tidy.go).
+func (t *fileTrack) stuck(it tidyItem) {
+	if t == nil || t.left == nil {
+		return
+	}
+	it.Src, it.ReportID = t.src, t.left.reportID
+	t.left.retired = append(t.left.retired, it)
 }
 
 // placed records that the entry is now at share. It has already happened,
@@ -193,6 +232,9 @@ type inflight struct {
 	aheads, from, placed  []string
 	staging, where, phase string
 	stagingWhere          string // the staging folder as the user sees it
+	// retire is the original's hidden name once the journal says it was
+	// about to be renamed there.
+	retire *tidyItem
 }
 
 // settle returns the move records an entry with no outcome must add: its
@@ -216,6 +258,8 @@ func (in *inflight) settle() []string {
 // report is what the batch's report says about the entry.
 func (in *inflight) report() string {
 	switch in.phase {
+	case "retiring":
+		return "Duplicate Finder stopped while removing the original, after its copy was saved at " + in.where + ". The original may have been set aside under a hidden name beside where it was; the next time you scan or move files, Duplicate Finder deletes it if it matches the copy exactly, and otherwise puts it back"
 	case "placed":
 		msg := "Duplicate Finder stopped while finishing this move. The moved copy is at " + in.where + " — check whether the original is still in its folder before deleting anything"
 		if in.staging != "" {
@@ -283,16 +327,28 @@ func (s *Server) replayMoveJournal() {
 	var cur *inflight
 	done := map[string]journalLine{}
 	folder := ""
+	// What the batch may have left behind for the next move or scan to
+	// settle (tidy.go): staging folders still there, and originals that were
+	// about to take their hidden name and never reached an outcome — or
+	// reached one that left them there.
+	var tidy []tidyItem
+	retired := func(in *inflight) {
+		if in != nil && in.retire != nil {
+			tidy = append(tidy, *in.retire)
+		}
+	}
 	for _, l := range lines {
 		switch {
 		case l.Begin != nil:
 			if cur != nil {
 				out = append(out, cur.settle()...)
+				retired(cur)
 			}
 			begin, ended, cur, done, folder = l.Begin, false, nil, map[string]journalLine{}, ""
 		case l.Start != "":
 			if cur != nil {
 				out = append(out, cur.settle()...)
+				retired(cur)
 			}
 			cur = &inflight{src: l.Start}
 		case l.Ahead != "" && cur != nil:
@@ -302,6 +358,16 @@ func (s *Server) replayMoveJournal() {
 		case l.Staging != "" && cur != nil:
 			cur.staging, cur.stagingWhere = l.Staging, l.Where
 			cur.phase, cur.where = "staging", l.Where
+			if stagingRemains(l.Staging) {
+				tidy = append(tidy, tidyItem{Staging: l.Where, StagingFS: l.Staging})
+			}
+		case l.Retire != "" && cur != nil:
+			id := ""
+			if begin != nil {
+				id = begin.ID
+			}
+			cur.retire = &tidyItem{Retired: l.Where, RetiredFS: l.Retire, OrigShare: l.Orig, Copy: l.Copy, Src: cur.src, ReportID: id}
+			cur.phase = "retiring"
 		case l.Placed != "" && cur != nil:
 			cur.placed = append(cur.placed, l.Placed)
 			cur.phase, cur.where = "placed", l.Where
@@ -313,6 +379,9 @@ func (s *Server) replayMoveJournal() {
 				folder = l.Folder
 			}
 			done[l.Done] = l
+			if !l.Moved {
+				retired(cur)
+			}
 			cur = nil
 		case l.End:
 			ended = true
@@ -322,6 +391,7 @@ func (s *Server) replayMoveJournal() {
 	if cur != nil {
 		out = append(out, cur.settle()...)
 		unsettled = cur
+		retired(cur)
 	}
 	if len(out) > 0 {
 		s.mu.Lock()
@@ -345,6 +415,7 @@ func (s *Server) replayMoveJournal() {
 			s.publishMoveReport(interruptedReport(begin, done, unsettled, folder))
 		}
 	}
+	s.addTidy(tidy...)
 	if err := s.saveState(); err != nil {
 		s.noteSaveError(err)
 		return // the journal stays: it holds what the saved state does not
