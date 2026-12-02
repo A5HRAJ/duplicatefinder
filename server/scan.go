@@ -205,6 +205,9 @@ func (s *Server) runScan(req ScanReq, roots []string, sess *fsSession, cancel ch
 		s.mu.Unlock()
 		return
 	}
+	// What an earlier move cut short left behind is settled first, while no
+	// move can run and before the walk could meet it (tidy.go).
+	s.tidyUp(sess)
 	want := map[string]bool{}
 	for _, t := range tools {
 		want[t] = true
@@ -640,6 +643,7 @@ func (s *Server) scanContent(req ScanReq, sess *fsSession, cancel chan struct{},
 		return outcome
 	}
 	res.Groups, res.Truncated = acc.final(s, dupFileCap, cancel)
+	res.Errors = append(res.Errors, acc.unreadableErrors()...)
 	m := req.Match
 	res.Match = &m
 	// The conflicting-files pass, over its own candidates. It runs after the

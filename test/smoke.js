@@ -543,7 +543,24 @@ async function waitForLoadAfter(win, seqBefore, min, tries) {
       !!lead && /then a new scan\./.test(lead.textContent) &&
       !!leadBody && leadBody.querySelectorAll('.df-issue').length === 3 &&
       !!leadPanel && leadPanel.autoScroll === true && !leadPanel.initialConfig.height);
+    check('a refused location is told how to grant access',
+      !!lead && /System internal user/.test(lead.textContent));
     if (dlg) dlg.close();
+    // A file whose read failed is not a missing grant: the explanation says
+    // it was left out of the comparison, and nothing about permissions.
+    win.state.results[t0] = Object.assign({}, saved, { errors: ['/v/a.bin: could not be read, so it was not compared with other files — input/output error'] });
+    const dlg2 = win.openIssuesDialog(t0);
+    await sleep(60);
+    const lead2 = dlg2 && dlg2.getEl() ? dlg2.getEl().dom.querySelector('.df-issues-lead') : null;
+    check('an unreadable file is explained as left out, with no permissions advice',
+      !!lead2 && /left out of the comparison/.test(lead2.textContent) && !/Permissions/.test(lead2.textContent));
+    if (dlg2) dlg2.close();
+    win.announceScanIssues(t0);
+    await sleep(20);
+    check('the scan toast gives the same explanation',
+      /left out of the comparison/.test(window.__lastToastText || '') && !/Permissions/.test(window.__lastToastText || ''));
+    win.dismissToast();
+    win.state.results[t0] = Object.assign({}, saved, { errors: ['/v/<img src=x onerror=1>: permission denied', '/v/b: permission denied', '… and 3 more locations could not be read'] });
     // A failed state save rides on the completion toast.
     win.state.saveError = 'results could not be saved to disk (no space) — they will be lost when the package restarts';
     win.announceScanIssues(t0);
@@ -1682,11 +1699,15 @@ async function waitForLoadAfter(win, seqBefore, min, tries) {
   }
 
   // ---- a move from results a newer scan replaced ---------------------------
-  // The window still shows the results it loaded, but another scan (from
-  // another window, say) has replaced them. The daemon refuses and nothing
-  // moves. The app must then put the newer results on screen — left as it
-  // was, the same choice is refused again however often it is made — and
-  // say so in a sentence, with a capital letter like DSM's own notices.
+  // The window still shows the rows it loaded, but another scan (from
+  // another window, say) has replaced them. The app has already HEARD of the
+  // newer scan — state.scannedAt is current — but the page that would have
+  // replaced the rows never arrived (a reload that failed), so the rows on
+  // screen are the older scan's. The move must say which scan its ROWS came
+  // from, the daemon refuses, and nothing moves. The app must then put the
+  // newer results on screen — left as it was, the same choice is refused
+  // again however often it is made — and say so in a sentence, with a
+  // capital letter like DSM's own notices.
   {
     for (let i = 0; i < 40 && !win.store.getCount(); i++) await sleep(200);
     const t = win.state.tool;
@@ -1694,7 +1715,14 @@ async function waitForLoadAfter(win, seqBefore, min, tries) {
     const rec = win.store.getAt(idx);
     const src = rec.get('path') + '/' + rec.get('name');
     const current = win.state.scannedAt[t];
-    win.state.scannedAt[t] = '2000-01-01T00:00:00Z'; // what an older window holds
+    check('a row carries the scan its page came from', !!current && rec.get('scannedAt') === current);
+    rec.data.scannedAt = '2000-01-01T00:00:00Z'; // the older page still on screen
+    const bodies = [];
+    const oa3 = window.Ext.Ajax.request;
+    window.Ext.Ajax.request = function (o) {
+      if (/\/move(\?|$)/.test(o.url || '')) bodies.push(o.jsonData);
+      return oa3.apply(this, arguments);
+    };
     win.sm.clearSelections();
     win.sm.selectRow(idx, true);
     const seq = win.__loads;
@@ -1708,11 +1736,15 @@ async function waitForLoadAfter(win, seqBefore, min, tries) {
     window.__lastChooser.fireEvent('choose', window.__lastChooser, { path: '/spare/moved-ui2' });
     for (let i = 0; i < 50 && !window.__lastToastText; i++) await sleep(100);
     for (let i = 0; i < 50 && win.__loads === seq; i++) await sleep(100);
+    window.Ext.Ajax.request = oa3;
+    check('the move names the scan its rows came from, not the newest one announced',
+      bodies.length === 1 && bodies[0].scanned === '2000-01-01T00:00:00Z');
     check('a move from replaced results moves nothing', idx >= 0 && fsm.existsSync(src));
     check('and says so in a sentence (' + JSON.stringify(window.__lastToastText) + ')',
       /^These results were replaced by a newer scan.*nothing was moved/.test(window.__lastToastText || ''));
     check('the newer results are fetched and put on screen (' + JSON.stringify([win.state.scannedAt[t] === current, win.__loads - seq]) + ')',
       win.state.scannedAt[t] === current && win.__loads > seq);
+    check('the reloaded rows carry the newer scan', win.store.getCount() > 0 && win.store.getAt(0).get('scannedAt') === current);
     check('the refused choice is cleared', win.sm.getCount() === 0);
     win.notify = realNotify;
   }

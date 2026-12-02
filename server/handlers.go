@@ -515,31 +515,30 @@ func destOpenError(err error) string {
 	return "destination is not a folder"
 }
 
-// vetDestination pins and vets a move or export destination and returns the
-// pinned handle (the caller closes it), its canonical and share-space paths
-// and the caller's session. One implementation for both handlers, so the
+// vetDestination vets a move or export destination and returns its
+// canonical and share-space paths and the caller's session. One implementation for both handlers, so the
 // checks — and their wording — cannot drift apart.
 //
-// Containment is decided from the pinned object's canonical path, and the
-// File Station operation later targets that same canonical path — so
-// swapping the destination for a symlink after validation cannot launder an
-// outside destination past the vetting, and the vetted destination and the
-// executed destination are never two different strings. The canonical
+// Containment is decided from the canonical path read off the opened folder
+// itself, and the File Station operation later targets that same canonical
+// path — so swapping the destination for a symlink after validation cannot
+// launder an outside destination past the vetting, and the vetted
+// destination and the executed destination are never two different strings.
+// The folder is closed again at once (dirhandle.Resolve): nothing after this
+// acts through it, and holding it open for the length of a move made DSM
+// stop the daemon when the destination's USB disk was unplugged. The canonical
 // containment stays native (the vetting exception); "is this a usable folder
 // for this DSM session" is File Station's question.
-func (s *Server) vetDestination(w http.ResponseWriter, r *http.Request, dest string) (destH *dirhandle.Handle, destCanon, destShare string, sess *fsSession, ok bool) {
-	destH, err := dirhandle.Open(dest)
-	if err != nil {
-		writeErr(w, 400, destOpenError(err))
-		return nil, "", "", nil, false
-	}
-	fail := func(code int, msg string) (*dirhandle.Handle, string, string, *fsSession, bool) {
-		destH.Close()
+func (s *Server) vetDestination(w http.ResponseWriter, r *http.Request, dest string) (destCanon, destShare string, sess *fsSession, ok bool) {
+	fail := func(code int, msg string) (string, string, *fsSession, bool) {
 		writeErr(w, code, msg)
-		return nil, "", "", nil, false
+		return "", "", nil, false
 	}
-	destCanon, err = destH.Canon()
-	if err != nil || !allowedPath(dest) || !isUnder(destCanon, volumeRootsResolved()) {
+	destCanon, err := dirhandle.Resolve(dest)
+	if err != nil {
+		return fail(400, destOpenError(err))
+	}
+	if !allowedPath(dest) || !isUnder(destCanon, volumeRootsResolved()) {
 		return fail(400, "destination outside allowed volumes")
 	}
 	// Execution is delegated to File Station with the caller's DSM session;
@@ -557,5 +556,5 @@ func (s *Server) vetDestination(w http.ResponseWriter, r *http.Request, dest str
 	} else if !exists || !isdir {
 		return fail(400, "destination is not a folder")
 	}
-	return destH, destCanon, destShare, sess, true
+	return destCanon, destShare, sess, true
 }

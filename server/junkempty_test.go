@@ -11,6 +11,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -183,6 +184,43 @@ func TestFolderHoldsOnlyJunkPagesThroughLargeListings(t *testing.T) {
 	done()
 	if err != nil || got {
 		t.Fatalf("real file inside a listing answered in smaller pieces: want false, got %v err %v", got, err)
+	}
+}
+
+// A listing page too large to read — long names — is asked for again in
+// smaller pages instead of failing the folder, and every entry is still seen:
+// a real file at the very end flips the answer. One entry too large even on
+// its own fails closed with an error, never as empty.
+func TestFolderHoldsOnlyJunkShrinksAPageTooLargeToRead(t *testing.T) {
+	old := fsReplyMax
+	fsReplyMax = 4 << 10
+	t.Cleanup(func() { fsReplyMax = old })
+
+	long := strings.Repeat("n", 200) + ".tmp"
+	many := make([]junkEnt, 300)
+	for i := range many {
+		many[i] = junkEnt{long, false}
+	}
+	sess, done := newJunkListFake(t, many, 500)
+	got, err := sess.folderHoldsOnlyJunk("/share/long", nil)
+	done()
+	if err != nil || !got {
+		t.Fatalf("long-named junk past one reply: want true, got %v err %v", got, err)
+	}
+	many[299] = junkEnt{strings.Repeat("n", 200) + ".dat", false}
+	sess, done = newJunkListFake(t, many, 500)
+	got, err = sess.folderHoldsOnlyJunk("/share/long", nil)
+	done()
+	if err != nil || got {
+		t.Fatalf("a real file at the end of a shrunk listing: want false, got %v err %v", got, err)
+	}
+
+	fsReplyMax = 100
+	sess, done = newJunkListFake(t, []junkEnt{{long, false}}, 500)
+	got, err = sess.folderHoldsOnlyJunk("/share/huge", nil)
+	done()
+	if got || !errors.Is(err, errReplyTooLarge) {
+		t.Fatalf("one entry too large to read: want the too-large error, got %v err %v", got, err)
 	}
 }
 

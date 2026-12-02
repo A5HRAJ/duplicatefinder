@@ -59,6 +59,16 @@ type MoveReq struct {
 	Scanned string `json:"scanned"`
 }
 
+// writeReplaced refuses a move whose files were chosen from results another
+// scan has replaced since. "replaced" tells the app to fetch the newer
+// results, so the list on screen is the one the next choice is made from.
+func writeReplaced(w http.ResponseWriter) {
+	writeJSON(w, 409, map[string]any{
+		"error":    "these results were replaced by a newer scan since you chose the files, so nothing was moved — choose the files again from the newer results",
+		"replaced": true,
+	})
+}
+
 func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 	req, folderName, ok := decodeMoveRequest(w, r)
 	if !ok {
@@ -75,29 +85,20 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 	// sufficient: mu is dropped on the next line.
 	s.mu.Lock()
 	scanning := s.job.Running
-	current := ""
-	if res := s.results[req.Tool]; res != nil {
-		current = res.Scanned
-	}
+	current := s.resultScannedLocked(req.Tool)
 	s.mu.Unlock()
 	if scanning {
 		writeErr(w, 409, "a scan is running — wait for it to finish before moving files")
 		return
 	}
 	if req.Scanned != "" && req.Scanned != current {
-		// "replaced" tells the app to fetch the newer results, so the list on
-		// screen is the one the next choice is made from.
-		writeJSON(w, 409, map[string]any{
-			"error":    "these results were replaced by a newer scan since you chose the files, so nothing was moved — choose the files again from the newer results",
-			"replaced": true,
-		})
+		writeReplaced(w)
 		return
 	}
-	destH, destCanon, destShare, sess, ok := s.vetDestination(w, r, req.Dest)
+	destCanon, destShare, sess, ok := s.vetDestination(w, r, req.Dest)
 	if !ok {
 		return
 	}
-	defer destH.Close()
 	// A destination inside a mount of this NAS's own shared folder puts the
 	// files somewhere else than the path the app records for them.
 	if sm, in := findSelfMounts().under(destCanon); in {
@@ -118,20 +119,27 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.moveMu.Unlock()
 
-	// THE guard. The pre-lock check above was taken before a File Station
-	// round trip, and a second move queued here waits for however long the
-	// first one runs — a scan can start in either window, and nothing re-read
-	// the flag afterwards. beginMove re-reads it and claims the slot in one
-	// mu section; two separate acquisitions would rebuild the same TOCTOU.
+	// THE guard. The pre-lock checks above were taken before File Station
+	// round trips, and a scan can start — and finish, replacing the results —
+	// in between. beginMove re-reads both and claims the slot in one mu
+	// section; two separate acquisitions would rebuild the same TOCTOU.
 	//
 	// endMove is deferred here rather than at the end so it covers every exit
 	// path, and because it is registered after moveMu's Unlock it runs first —
 	// the claim is always dropped while moveMu is still held.
-	if !s.beginMove() {
+	switch s.beginMove(req.Tool, req.Scanned) {
+	case moveScanRunning:
 		writeErr(w, 409, "a scan is running — wait for it to finish before moving files")
+		return
+	case moveResultsReplaced:
+		writeReplaced(w)
 		return
 	}
 	defer s.endMove()
+
+	// What an earlier move cut short left behind is settled first, while
+	// this move holds the claim (tidy.go).
+	s.tidyUp(sess)
 
 	v := s.newMoveVet(req, sess)
 	// A reference folder is read-only in both directions: nothing leaves it,
@@ -221,6 +229,11 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 	}
 	saved := false
 	defer func() { jr.finish(saved) }()
+	// What a file cut short leaves behind is noted for the next move or scan
+	// to tidy up (tidy.go). Registered after the journal's finish, so it runs
+	// first: once the journal is gone, this note is the only record.
+	left := &batchLeft{reportID: req.ID}
+	defer s.noteLeftovers(left)
 
 	moved := []string{}
 	var renamed []map[string]string
@@ -245,7 +258,7 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 			errs = append(errs, map[string]string{"path": src, "error": journalWriteError(jerr).Error()})
 			continue
 		}
-		sess.track = &fileTrack{j: jr, src: src, destShare: destShare, destCanon: destCanon}
+		sess.track = &fileTrack{j: jr, src: src, destShare: destShare, destCanon: destCanon, left: left}
 		// Announce the file BEFORE working on it: the whole point is to name
 		// what is currently taking the time, and a large cross-volume copy
 		// sits on this iteration for minutes. note lets the per-file step say
@@ -752,21 +765,17 @@ func (s *Server) moveOne(v *moveVet, batch func() (string, error), sess *fsSessi
 	if !allowedPath(src) {
 		return "", "", false, errors.New("outside allowed volumes")
 	}
-	// Pin the source's parent (src itself may be a symlink; the move takes
-	// the link, never what it points at) and derive the canonical path from
-	// the pinned handle: the guards below AND the File Station move all act
-	// on that one canonical path, so the vetted path and the executed path
-	// are never two different strings, and a parent swapped for a symlink
-	// after the checks cannot redirect the operation to files living
-	// elsewhere. (File Station is an external process, so the handle itself
-	// cannot carry the move — acting on the handle's canonical path is the
-	// strongest available guarantee.)
-	parentH, err := dirhandle.Open(filepath.Dir(src))
-	if err != nil {
-		return "", "", false, errors.New("cannot resolve path")
-	}
-	defer parentH.Close()
-	pCanon, err := parentH.Canon()
+	// Resolve the source's parent (src itself may be a symlink; the move
+	// takes the link, never what it points at) to the canonical path read
+	// off the opened folder: the guards below AND the File Station move all
+	// act on that one canonical path, so the vetted path and the executed
+	// path are never two different strings, and a parent swapped for a
+	// symlink after the checks cannot redirect the operation to files living
+	// elsewhere. (File Station is an external process, so a handle cannot
+	// carry the move — acting on the canonical path is the strongest
+	// available guarantee, and the folder is not held open meanwhile: on a
+	// USB disk being unplugged, DSM stops any process that holds it.)
+	pCanon, err := dirhandle.Resolve(filepath.Dir(src))
 	if err != nil {
 		return "", "", false, errors.New("cannot resolve path")
 	}
@@ -980,35 +989,39 @@ func execMoveFSAt(sess *fsSession, src, cp, destShare, destCanon string, wants [
 	}
 	// A file's content is hashed before it moves. Placed above batch() with
 	// every other refusal, so a verify refusal creates nothing.
+	// Across filesystems File Station's own move is copy-then-delete, and it
+	// deletes the original before the copy is on the destination disk: a
+	// power cut there loses both. So every move across filesystems copies,
+	// checks the copy when verifying, forces it onto its disk, and only then
+	// removes the original (transit.go). On one filesystem a move is a
+	// rename and no byte of it travels.
+	transit := crossesFS(filepath.Dir(cp), destCanon)
 	preHash := ""
 	var preStat os.FileInfo // taken BEFORE the hash: a write during it shows
-	if verify && !e.IsDir {
+	if !e.IsDir && (verify || transit) {
 		preStat, _ = os.Lstat(cp)
+	}
+	if verify && !e.IsDir {
 		if preHash, err = preMoveHash(cp, want, note); err != nil {
 			return "", err
 		}
 	}
-	// Across filesystems File Station's move is copy-then-delete, so a
-	// verified move there copies, checks the copy, and only then removes the
-	// original (transit.go). A folder is verified only on that path: on one
-	// filesystem its move is a rename and no byte of it travels.
-	transit := verify && crossesFS(filepath.Dir(cp), destCanon)
-	ref := transitRef{hash: preHash}
+	ref := transitRef{hash: preHash, readBack: verify}
 	if preStat != nil && preStat.Mode().IsRegular() {
 		ref.size, ref.mtimeNs = preStat.Size(), preStat.ModTime().UnixNano()
 	}
 	if transit && e.IsDir {
-		if note != nil {
+		if note != nil && verify {
 			note(" — verifying")
 		}
-		man, merr := takeManifest(cp, true)
+		man, merr := takeManifest(cp, verify)
 		if merr != nil {
-			return "", errors.New("could not read what the folder holds to verify it (" + merr.Error() + ") — nothing was moved")
+			return "", errors.New("could not read what the folder holds (" + merr.Error() + ") — nothing was moved")
 		}
 		if !manifestHoldsOnlyJunk(man) {
 			return "", errors.New("the folder is no longer empty — rescan and try again")
 		}
-		ref = transitRef{isDir: true, man: man}
+		ref = transitRef{isDir: true, man: man, readBack: verify}
 	}
 	outShare := destShare
 	if batch != nil {

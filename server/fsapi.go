@@ -337,15 +337,27 @@ func (s *fsSession) decorate(req *http.Request) {
 	}
 }
 
+// fsReplyMax bounds how much of one File Station reply is read. A listing
+// page of 500 entries whose paths are each near the 4 KiB limit runs to a
+// few MiB, so the bound sits well above that. A reply past it is
+// errReplyTooLarge, never a truncated reply read as garbage, so a caller
+// that pages can ask for a smaller page.
+var fsReplyMax int64 = 16 << 20
+
+var errReplyTooLarge = errors.New("the reply from File Station was too large to read")
+
 func (s *fsSession) do(req *http.Request, api string, out any) error {
 	resp, err := fsHTTP.Do(req)
 	if err != nil {
 		return fmt.Errorf("cannot reach DSM: %v", err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, fsReplyMax+1))
 	if err != nil {
 		return err
+	}
+	if int64(len(body)) > fsReplyMax {
+		return errReplyTooLarge
 	}
 	// A name that is not UTF-8 comes back from DSM as the bytes it holds.
 	// Escaped before decoding — JSON structure is ASCII, so every such byte
@@ -784,7 +796,8 @@ func (e unsettledError) Error() string {
 // what lets the caller find the moved file again, e.g. to read it back for
 // verification. want is the identity the scan recorded for the entry; when
 // File Station's answer is lost it decides whether the entry now at the
-// destination is ours (arrived).
+// destination is ours (arrived). With an unsettledError it returns where
+// below outShare the entry would land, so the caller can record it.
 func moveViaFS(s *fsSession, srcShare, outShare string, want entIdent) (string, error) {
 	base := filepath.Base(srcShare)
 	// Probe for the collision by asking File Station about that one name
@@ -850,15 +863,29 @@ func moveViaFS(s *fsSession, srcShare, outShare string, want entIdent) (string, 
 		return "", err
 	}
 	tmp := ".dupfinder-tmp-" + hex.EncodeToString(buf)
+	tmpShare := outShare + "/" + tmp
+	// Journaled before it exists, so a stop right after it is made leaves no
+	// folder nothing knows about (tidy.go).
+	if err := s.track.staging(tmpShare); err != nil {
+		return "", err
+	}
 	if err := s.createFolder(outShare, tmp, false); err != nil {
 		return "", err
 	}
-	tmpShare := outShare + "/" + tmp
-	if err := s.track.staging(tmpShare); err != nil {
-		s.removeEmptyFolder(tmpShare)
-		return "", err
-	}
 	if err := s.copyMoveOnce(srcShare, tmpShare); err != nil {
+		// No answer at all — from the move, or from File Station's task list
+		// — and the move may still be running: a copy to another volume keeps
+		// the source in place until its very end. Nothing in the staging
+		// folder can say "nothing moved" then: it may be empty, or unreadable,
+		// only because the file has not arrived yet. So the same wait as the
+		// direct attempt above. A source that leaves means the move ran, and
+		// the staging folder is settled below as usual; a source still in
+		// place is unsettled, and the staging folder is kept for the entry to
+		// land in. finalName then names where in it, so the request records
+		// that as a copy this app put there.
+		if moveOutcomeUnknown(err) && !s.sourceLeaves(srcShare) {
+			return tmp + "/" + base, unsettledError{dest: tmpShare}
+		}
 		// The staging folder may be holding the ONLY copy — whatever the
 		// error said. A coded reply does not mean the move did not happen:
 		// the task had already been started, and a coded error can come
@@ -1196,9 +1223,11 @@ func (s *fsSession) folderIsEmpty(folderShare string) (bool, error) {
 // folders the walk has just read, so confirming costs no more round trips
 // than the empty folders found. Each page asks for the entries after the
 // ones received, not after the ones asked for, so a DSM that answers a
-// listing in smaller pieces cannot make this skip any.
+// listing in smaller pieces cannot make this skip any. A page whose reply is
+// too large to read — very long names — is asked for again at half the size,
+// down to one entry at a time.
 func (s *fsSession) folderHoldsOnlyJunk(folderShare string, cancel chan struct{}) (bool, error) {
-	const page = 500
+	page := 500
 	seen := 0
 	todo := []string{folderShare}
 	for len(todo) > 0 {
@@ -1220,6 +1249,10 @@ func (s *fsSession) folderHoldsOnlyJunk(folderShare string, cancel chan struct{}
 				"offset":      {strconv.Itoa(off)},
 				"limit":       {strconv.Itoa(page)},
 			}, &data); err != nil {
+				if errors.Is(err, errReplyTooLarge) && page > 1 {
+					page /= 2
+					continue
+				}
 				return false, err
 			}
 			for _, f := range data.Files {

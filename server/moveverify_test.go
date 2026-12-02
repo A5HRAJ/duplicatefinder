@@ -76,6 +76,18 @@ type moveVerifyFake struct {
 	// CopyMove writes half of each file there, leaves the source where it
 	// is, and answers with this error code.
 	fillDest int
+	// onRename and onDelete, when set, are asked first about each Rename or
+	// Delete (share-space); false fails it, as a File Station error would.
+	onRename func(path, name string) bool
+	onDelete func(path string) bool
+	// onCreate is told of each CreateFolder before it is made.
+	onCreate func(path, name string)
+	// falseDelete, when it returns true for a path, answers its Delete as
+	// done without deleting anything: DSM on a damaged disk.
+	falseDelete func(path string) bool
+	// away makes the share's disk unplugged: DSM drops the shared folder,
+	// and every lookup in it, the share itself included, finds nothing.
+	away bool
 }
 
 type fakeTask struct {
@@ -208,7 +220,7 @@ func newMoveVerifyFake(t *testing.T) (*moveVerifyFake, *fsSession) {
 				files := make([]map[string]any, 0, len(paths))
 				for _, p := range paths {
 					st, err := os.Stat(f.real(p))
-					if err != nil {
+					if err != nil || f.away {
 						files = append(files, map[string]any{"path": p, "code": 408})
 						continue
 					}
@@ -230,6 +242,9 @@ func newMoveVerifyFake(t *testing.T) (*moveVerifyFake, *fsSession) {
 			json.Unmarshal([]byte(r.FormValue("name")), &names)
 			for i := range dirs {
 				full := dirs[i] + "/" + names[i]
+				if f.onCreate != nil {
+					f.onCreate(dirs[i], names[i])
+				}
 				f.created = append(f.created, full)
 				if r.FormValue("force_parent") == "true" {
 					os.MkdirAll(f.real(full), 0o755)
@@ -347,6 +362,10 @@ func newMoveVerifyFake(t *testing.T) (*moveVerifyFake, *fsSession) {
 			json.Unmarshal([]byte(r.FormValue("path")), &ps)
 			json.Unmarshal([]byte(r.FormValue("name")), &ns)
 			for i := range ps {
+				if f.onRename != nil && !f.onRename(ps[i], ns[i]) {
+					fakeEnv(w, 900, nil)
+					return
+				}
 				os.Rename(f.real(ps[i]), filepath.Join(filepath.Dir(f.real(ps[i])), ns[i]))
 			}
 			fakeEnv(w, 0, nil)
@@ -361,6 +380,13 @@ func newMoveVerifyFake(t *testing.T) (*moveVerifyFake, *fsSession) {
 				f.recursiveDeletes++
 			}
 			for _, p := range dp {
+				if f.onDelete != nil && !f.onDelete(p) {
+					fakeEnv(w, 900, nil)
+					return
+				}
+				if f.falseDelete != nil && f.falseDelete(p) {
+					continue
+				}
 				// Real DSM semantics: recursive=false refuses a non-empty folder.
 				rm := os.RemoveAll
 				if r.FormValue("recursive") == "false" {
@@ -846,6 +872,53 @@ func TestLostStartReplyWithNoTaskListIsUnsettled(t *testing.T) {
 	}
 	if got, rerr := os.ReadFile(p); rerr != nil || !bytes.Equal(got, body) {
 		t.Fatalf("the source must be untouched (%v)", rerr)
+	}
+}
+
+// The same lost answer on a move that goes through a staging folder (the
+// name is taken at the destination). The staging folder is empty — or cannot
+// even be looked into — only because the file has not arrived yet, and the
+// source is still in place because a copy to another volume removes it only
+// at the end. Saying "nothing was moved" then was wrong the moment File
+// Station finished: the file sat in a hidden folder, its row still listed as
+// in place, recorded nowhere. It is unsettled, like the direct case, and the
+// staging folder is kept for it to land in.
+func TestLostStartReplyOfAStagedMoveIsUnsettled(t *testing.T) {
+	for _, lookupFails := range []bool{false, true} {
+		t.Run(map[bool]string{false: "lookupWorks", true: "lookupFails"}[lookupFails], func(t *testing.T) {
+			f, sess := newMoveVerifyFake(t)
+			dest := filepath.Join(f.root, "dest")
+			os.Mkdir(dest, 0o755)
+			os.WriteFile(filepath.Join(dest, "a.bin"), []byte("a namesake"), 0o644) // forces staging
+			p, want, body := mkMoveFile(t, f, "a.bin")
+			defer func(d time.Duration) { statusGiveUp = d }(statusGiveUp)
+			statusGiveUp = 300 * time.Millisecond
+			f.slowMove, f.lostStart, f.noTaskList = true, true, true
+			f.loseStagingInfo = lookupFails
+			at, err := execMoveFSAt(sess, p, p, "/Backups/dest", dest, []entIdent{want}, nil, true, nil)
+			var ue unsettledError
+			if !errors.As(err, &ue) {
+				t.Fatalf("an unknowable outcome must be reported unsettled, got %v", err)
+			}
+			var mbe movedButError
+			if errors.As(err, &mbe) {
+				t.Fatal("the source is still in place: its row must not be pruned")
+			}
+			if filepath.Base(at) != "a.bin" || !strings.HasPrefix(filepath.Base(filepath.Dir(at)), ".dupfinder-tmp-") || filepath.Dir(filepath.Dir(at)) != dest {
+				t.Fatalf("the landing path in the staging folder must be reported so it is recorded, got %q", at)
+			}
+			if st, serr := os.Stat(filepath.Dir(at)); serr != nil || !st.IsDir() {
+				t.Fatal("the staging folder the file may still land in was removed")
+			}
+			if got, rerr := os.ReadFile(p); rerr != nil || !bytes.Equal(got, body) {
+				t.Fatalf("the source must be untouched (%v)", rerr)
+			}
+			// File Station then finishes: the file is where the report said.
+			f.landPending()
+			if got, rerr := os.ReadFile(at); rerr != nil || !bytes.Equal(got, body) {
+				t.Fatalf("the file must arrive at the reported landing path (%v)", rerr)
+			}
+		})
 	}
 }
 

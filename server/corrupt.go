@@ -173,6 +173,11 @@ func (t *corruptTop) add(c corruptSet) {
 	t.sets = t.sets[:t.limit]
 }
 
+// noteUnreadable counts a member whose content could not be read with the
+// candidates never examined. The pass lists and judges it all the same
+// (hashSubSpill's onUnreadable), so it needs no line of its own.
+func (t *corruptTop) noteUnreadable(string, error) { t.noteSkipped(1) }
+
 // noteSkipped records candidates a window cap meant were never examined.
 func (t *corruptTop) noteSkipped(n int) {
 	t.mu.Lock()

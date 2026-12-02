@@ -96,7 +96,13 @@ can be told from copies, and so is what the file occupies on disk (`physOf`:
 actually free. Unreadable locations are
 collected into the scan's error list, bounded at 20,000 entries (the figure
 the flat tools' lists use) plus a line saying how many more there were; the
-app lists every one.
+app lists every one. A file whose content cannot be read while the duplicates
+scan compares it (`groupTop.noteUnreadable`) goes on the same list with its
+reason, under the same bound: it cannot be grouped, and neither can the copy
+it would have matched, so leaving it out in silence would read as "no
+duplicates here". The app's explanation above the list fits what is on it:
+the permissions grant for a refused location, "left out of the comparison"
+for a failed read.
 
 ### Duplicates
 
@@ -292,6 +298,23 @@ a move whose answer was lost), the moved rows are pruned, and an interrupted
 report says what moved, what was in flight and where to look for it, and what
 was never reached. A file whose journal line cannot be written is not moved.
 
+Two things a move cut short can leave behind are tidied up by the app itself
+(`server/tidy.go`, listed in `var/tidy.json`): a hidden holding folder
+(`.dupfinder-tmp-…`), journaled before it is made, and an original under its
+hidden `.dupfinder-del-…` name, journaled with its copy's path before the
+rename. Both are settled at the start of the next move or scan, the first
+moment a DSM session is at hand and no move can run. An empty holding folder
+is removed (recursive=false); one holding anything is left, since the report
+names it. A hidden original is deleted only when it matches its copy byte for
+byte (a folder: every entry); anything else puts it back under its own name,
+and the latest report is updated if it is still that move's. A delete is
+believed only once its target is gone: DSM can answer that a delete succeeded
+when the disk refused it (an exFAT disk unplugged mid-write), and the item
+stays listed until the disk lets it go. A holding folder that cannot be
+found is kept while its disk may be away (neither it nor its parent can be
+seen) and settled once File Station lists the shared folder again: a disk
+can come back without folders made moments before it was unplugged.
+
 `var/scan.interrupted` records a scan in flight: its tools, generation and
 normalized request. Found at daemon start it means the scan died, and the app
 offers **Resume** or **Start Over** at the next Scan click when the run
@@ -315,12 +338,18 @@ symlink-resolved paths so an alias cannot slip past a prefix test:
    key.
 2. No scan may be running (checked cheaply before the destination round trip
    and again, authoritatively, after the lock is taken).
-3. The destination is pinned, resolved and checked for containment in the
-   volumes, then mapped to File Station's share space through the session's
+3. The destination is opened, resolved from the opened folder and closed again
+   at once (`dirhandle.Resolve`), then checked for containment in the
+   volumes and mapped to File Station's share space through the session's
    share table, which is fetched from File Station and never derived by
    string surgery (external shares mount under a directory that differs from
    their name). A destination inside a reference folder is refused: nothing
    leaves a reference folder and nothing is moved into one.
+   Nothing after this acts through an open folder — every step goes through
+   File Station by the resolved path — so none is held open during the
+   batch: DSM's unmount of a USB disk that is unplugged stops every process
+   holding something open on it, and a held destination once stopped the
+   daemon that way. Each source's folder is resolved the same way.
    Before anything is created, DSM is asked which folders a sync service
    keeps in step elsewhere (Hybrid Share and ShareSync flags on the shared
    folders, Cloud Sync's tasks, Synology Drive's team folders). Those
@@ -395,24 +424,31 @@ move began and is taken once File Station refuses it, the report says an
 incomplete copy may be there; that file is not deleted, since another writer
 may have taken the name.
 
-A verified move that leaves one filesystem for another — another volume, a
-USB disk, a remote folder mounted in a share, or another shared folder on
-Btrfs, where each is its own subvolume (`server/transit.go`) — does not use
-`remove_src`, because File Station's move there is copy-then-delete and a
-check run afterwards could only report damage once the original was gone.
-Instead the entry is copied into a staging folder at the destination, the
-copy is read back and must reproduce the content that left (a file's hash; a
-junk-only folder's every entry), and only then is it put in place and the
-original retired: renamed to a hidden name beside itself — one atomic step
-that takes it out of reach of anything still writing to its path — re-checked
-against what was verified, and deleted. A copy that does not match is
+A move that leaves one filesystem for another — another volume, a USB disk,
+a remote folder mounted in a share, or another shared folder on Btrfs, where
+each is its own subvolume (`server/transit.go`) — does not use `remove_src`.
+File Station's move there is copy-then-delete: a check run afterwards could
+only report damage once the original was gone, and the original is deleted
+while the copy may still be only in the NAS's memory, so a power cut loses
+both (measured on a DS124 with an exFAT USB disk). Instead the entry is
+copied into a staging folder at the destination; with Verify on, the copy is
+read back and must reproduce the content that left (a file's hash; a
+junk-only folder's every entry). The copy is then forced onto its disk
+(`server/settle.go`: a flush of the whole destination filesystem, since on
+FAT-family disks a file's folder entry is separate from its data, then a
+sync of the copy itself so a failed write is reported), put in place, the
+rename forced out too, and only then is the original retired: renamed to a
+hidden name beside itself — one atomic step that takes it out of reach of
+anything still writing to its path — re-checked against what was recorded,
+and deleted. A copy that does not match, or cannot be confirmed as saved, is
 discarded and the original is untouched; an original that changed meanwhile
-is put back under its own name and both copies are reported. The one
-recursive delete in the package belongs to this flow and only ever removes a
-staging folder whose original is confirmed in place, or a retired original
-folder that has just been compared entry by entry with its verified copy.
-Unverified moves, and verified moves within one filesystem, stay a single
-File Station move: no byte of the latter travels.
+is put back under its own name and both copies are reported. Flushing needs
+the copy opened, so the package user needs read access to the destination
+share whether or not Verify is on. The one recursive delete in the package
+belongs to this flow and only ever removes a staging folder whose original
+is confirmed in place, or a retired original folder that has just been
+compared entry by entry with its copy. A move within one filesystem stays a
+single File Station move: it is a rename, and no byte of it travels.
 
 In preserve mode the batch's tool folder is allocated lazily, once per
 request, after the first file has cleared every check, so an all-refused

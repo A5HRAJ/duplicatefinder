@@ -289,3 +289,139 @@ func TestRecordNamesAreBoundedInBytes(t *testing.T) {
 		t.Fatalf("held %d entries, %d bytes, over=%v", m.n, m.bytes, m.over)
 	}
 }
+
+// A folder moved flat is recorded in the folder it landed in, so a scan
+// started INSIDE the moved folder must read the record above it: with the
+// app's own record lost, the files in it would otherwise count as copies to
+// keep. Only what lies at or below the scan root is taken, only records
+// written for the folder they are in count, and nothing above the shared
+// folder is read.
+func TestARecordAboveTheScanRootIsRead(t *testing.T) {
+	vol, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	share := filepath.Join(vol, "share")
+	dest := filepath.Join(share, "dest")
+	j1 := filepath.Join(dest, "j1")
+	os.MkdirAll(filepath.Join(j1, "x"), 0o755)
+	defer func(f func(string) string) { markShareRoot = f }(markShareRoot)
+	markShareRoot = func(c string) string {
+		if c == share || strings.HasPrefix(c, share+"/") {
+			return share
+		}
+		return ""
+	}
+	mtime := int64(1700000000)
+	at := time.Unix(mtime, 0)
+	write := func(dir, folder string, ents ...movedMarkEntry) {
+		os.MkdirAll(filepath.Join(dir, movedMarkDir), 0o755)
+		body, _ := json.Marshal(movedMarkRecord{Folder: folder, Moved: ents})
+		os.WriteFile(filepath.Join(dir, movedMarkDir, fmt.Sprintf("r%d.json", time.Now().UnixNano())), body, 0o644)
+	}
+	// What a flat move of the junk-only folder j1 into dest wrote.
+	write(dest, markFolderKey(dest),
+		movedMarkEntry{"j1/Thumbs.db", 4, mtime}, movedMarkEntry{"j1/x/desktop.ini", 5, mtime},
+		movedMarkEntry{"j10/Thumbs.db", 6, mtime}, movedMarkEntry{"top.bin", 7, mtime})
+	// Two levels up, in the shared folder itself.
+	write(share, markFolderKey(share), movedMarkEntry{"dest/j1/x/a.bin", 8, mtime})
+	// Copied into dest from somewhere else: speaks for nothing here.
+	write(dest, "/elsewhere", movedMarkEntry{"j1/copied.bin", 9, mtime})
+	// Above the shared folder: never read.
+	write(vol, markFolderKey(vol), movedMarkEntry{"share/dest/j1/above.bin", 10, mtime})
+
+	scan := func(root string) *movedMarks {
+		h, err := dirhandle.Open(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+		m := newMovedMarks(nil)
+		m.load(h, ".", root, root)
+		return m
+	}
+	recognised := func(m *movedMarks, dir, name string, size int64) bool {
+		_, ok := m.match(dir, name, size, at)
+		return ok
+	}
+
+	m := scan(j1)
+	for _, tc := range []struct {
+		dir, name string
+		size      int64
+		want      bool
+	}{
+		{j1, "Thumbs.db", 4, true},
+		{filepath.Join(j1, "x"), "desktop.ini", 5, true},
+		{filepath.Join(j1, "x"), "a.bin", 8, true},
+		{filepath.Join(dest, "j10"), "Thumbs.db", 6, false}, // a sibling of the root, not under it
+		{dest, "top.bin", 7, false},
+		{j1, "copied.bin", 9, false},
+		{j1, "above.bin", 10, false},
+	} {
+		if got := recognised(m, tc.dir, tc.name, tc.size); got != tc.want {
+			t.Errorf("scan rooted at j1: %s/%s recognised=%v, want %v", tc.dir, tc.name, got, tc.want)
+		}
+	}
+	if m.n != 3 {
+		t.Errorf("scan rooted at j1 held %d entries, want 3", m.n)
+	}
+	if len(m.issues) != 0 {
+		t.Errorf("unexpected problems: %v", m.issues)
+	}
+
+	// Deeper still: only what is below that root.
+	m = scan(filepath.Join(j1, "x"))
+	if !recognised(m, filepath.Join(j1, "x"), "desktop.ini", 5) || !recognised(m, filepath.Join(j1, "x"), "a.bin", 8) {
+		t.Error("a scan rooted at j1/x missed the records above it")
+	}
+	if m.n != 2 {
+		t.Errorf("scan rooted at j1/x held %d entries, want 2", m.n)
+	}
+
+	// Rooted at the destination itself, nothing changes: its own record is
+	// read where it is, and the shared folder's entry lands below it.
+	m = scan(dest)
+	if !recognised(m, j1, "Thumbs.db", 4) || !recognised(m, filepath.Join(j1, "x"), "a.bin", 8) {
+		t.Error("a scan rooted at the destination lost its records")
+	}
+}
+
+// A record is split by what it ENCODES to, not by its count of entries:
+// names full of quotes and backslashes double in size once escaped, and a
+// record of long ones could pass the count yet be refused by every reader.
+// Each record written fits what a reader takes, and every entry reads back.
+func TestARecordIsSplitByItsEncodedSize(t *testing.T) {
+	defer func(n int) { movedMarkWriteMax = n }(movedMarkWriteMax)
+	movedMarkWriteMax = 1500
+	f, sess := newMoveVerifyFake(t)
+	dest := filepath.Join(f.root, "dest")
+	os.Mkdir(dest, 0o755)
+	var landed []string
+	for i := 0; i < 10; i++ {
+		p := filepath.Join(dest, fmt.Sprintf("%02d %s.bin", i, strings.Repeat(`"\`, 50)))
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Skipf("this filesystem cannot hold the name: %v", err)
+		}
+		landed = append(landed, p)
+	}
+	if err := leaveMovedMark(sess, "/Backups/dest", dest, landed); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadDir(filepath.Join(dest, movedMarkDir))
+	if len(raw) < 2 {
+		t.Fatalf("ten escaped names in one record of at most %d bytes: want several records, got %d", movedMarkWriteMax, len(raw))
+	}
+	for _, e := range raw {
+		if fi, _ := e.Info(); fi.Size() > int64(movedMarkWriteMax) {
+			t.Errorf("%s is %d bytes, more than the %d a record may hold", e.Name(), fi.Size(), movedMarkWriteMax)
+		}
+	}
+	h, _ := dirhandle.Open(dest)
+	defer h.Close()
+	m := newMovedMarks(nil)
+	m.load(h, ".", "/d", dest)
+	if m.n != 10 || len(m.report()) != 0 {
+		t.Fatalf("read back %d of 10 entries, problems %v", m.n, m.report())
+	}
+}
