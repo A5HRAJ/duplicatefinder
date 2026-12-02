@@ -4,6 +4,31 @@ Notable changes to Duplicate Finder. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are the
 package versions shown in Package Center.
 
+## [1.1.15] - 2026-12-02
+
+### Fixed
+- If the disk an interrupted move came from was unplugged when the next
+  scan ran, the tidy-up took the hidden original as already dealt with
+  and forgot it, leaving it hidden. It now waits until the disk is back,
+  then settles it.
+- Before deleting a hidden original, the tidy-up now makes sure its copy
+  is saved on the destination disk, and checks the original once more in
+  case something changed it after the comparison.
+- A hidden holding folder is removed only while it holds nothing but
+  Duplicate Finder's own copy; anything else found in it is left alone
+  and the report says so.
+- A file named `@eaDir` was skipped when a moved folder was compared with
+  its copy, as if it were one of DSM's thumbnail folders. Only folders of
+  that name are skipped now.
+- If File Station's replies were lost twice in a row while an original
+  was being hidden or deleted, the app could stop tracking it. It is now
+  noted for the tidy-up, and a restart keeps the note.
+- If the tidy-up list could not be saved (a full package volume), a
+  restart lost what was left to tidy. The move's journal is now kept so
+  the next start still knows.
+- When a copy has gone missing, the tidy-up now says the original is back
+  and is the only copy, instead of "both copies exist".
+
 ## [1.1.14] - 2026-12-02
 
 ### Changed
