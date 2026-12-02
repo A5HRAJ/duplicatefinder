@@ -985,35 +985,39 @@ func execMoveFSAt(sess *fsSession, src, cp, destShare, destCanon string, wants [
 	}
 	// A file's content is hashed before it moves. Placed above batch() with
 	// every other refusal, so a verify refusal creates nothing.
+	// Across filesystems File Station's own move is copy-then-delete, and it
+	// deletes the original before the copy is on the destination disk: a
+	// power cut there loses both. So every move across filesystems copies,
+	// checks the copy when verifying, forces it onto its disk, and only then
+	// removes the original (transit.go). On one filesystem a move is a
+	// rename and no byte of it travels.
+	transit := crossesFS(filepath.Dir(cp), destCanon)
 	preHash := ""
 	var preStat os.FileInfo // taken BEFORE the hash: a write during it shows
-	if verify && !e.IsDir {
+	if !e.IsDir && (verify || transit) {
 		preStat, _ = os.Lstat(cp)
+	}
+	if verify && !e.IsDir {
 		if preHash, err = preMoveHash(cp, want, note); err != nil {
 			return "", err
 		}
 	}
-	// Across filesystems File Station's move is copy-then-delete, so a
-	// verified move there copies, checks the copy, and only then removes the
-	// original (transit.go). A folder is verified only on that path: on one
-	// filesystem its move is a rename and no byte of it travels.
-	transit := verify && crossesFS(filepath.Dir(cp), destCanon)
-	ref := transitRef{hash: preHash}
+	ref := transitRef{hash: preHash, readBack: verify}
 	if preStat != nil && preStat.Mode().IsRegular() {
 		ref.size, ref.mtimeNs = preStat.Size(), preStat.ModTime().UnixNano()
 	}
 	if transit && e.IsDir {
-		if note != nil {
+		if note != nil && verify {
 			note(" — verifying")
 		}
-		man, merr := takeManifest(cp, true)
+		man, merr := takeManifest(cp, verify)
 		if merr != nil {
-			return "", errors.New("could not read what the folder holds to verify it (" + merr.Error() + ") — nothing was moved")
+			return "", errors.New("could not read what the folder holds (" + merr.Error() + ") — nothing was moved")
 		}
 		if !manifestHoldsOnlyJunk(man) {
 			return "", errors.New("the folder is no longer empty — rescan and try again")
 		}
-		ref = transitRef{isDir: true, man: man}
+		ref = transitRef{isDir: true, man: man, readBack: verify}
 	}
 	outShare := destShare
 	if batch != nil {

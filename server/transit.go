@@ -56,6 +56,12 @@ type transitRef struct {
 	// pass and delete the only copy of the newer bytes. 0 when not taken.
 	size    int64
 	mtimeNs int64
+	// readBack is Verify: the copy is read back and must reproduce hash (a
+	// file) or man (a folder) before it is used. Without it the copy is still
+	// forced onto its disk before the original goes, but its bytes are not
+	// read; man is then names, types and sizes only, kept to tell whether the
+	// original changed before it is removed.
+	readBack bool
 }
 
 // manEnt is one entry of a folder manifest, keyed by its path inside the
@@ -231,6 +237,16 @@ func readBackFailure(err error) string {
 	return "the copy at the destination could not be read back to verify it (" + err.Error() + ")"
 }
 
+// settleFailure says why a copy could not be confirmed as saved on the
+// destination disk. Saving it needs it opened, so a refusal there is the
+// package user lacking read access to the destination share.
+func settleFailure(err error) string {
+	if errors.Is(err, fs.ErrPermission) {
+		return "the copy could not be confirmed as saved to the destination disk — grant the package user read access to the destination share"
+	}
+	return "the copy could not be confirmed as saved to the destination disk (" + err.Error() + ")"
+}
+
 // renamedInside names an entry of a copied folder that arrived under another
 // name because the destination could not store it as it was, "" when the
 // copy differs for any other reason. Only names mayBeRenamed flags count, and
@@ -261,19 +277,22 @@ func untouched(why string) error {
 }
 
 // transitViaFS moves the entry at srcShare (filesystem path cp) into outShare
-// (filesystem path outFS) across filesystems with verification:
+// (filesystem path outFS) across filesystems:
 //
 //  1. COPY it into a fresh hidden staging folder at the destination.
-//  2. READ THE COPY BACK and require ref — the content that left. A mismatch
-//     discards the copy and leaves the original alone.
-//  3. Put the copy in place (claimFromStaging: a rename on the destination's
-//     filesystem, " (n)" on a name clash, never an overwrite).
-//  4. Retire the original (retireOriginal).
+//  2. With Verify, READ THE COPY BACK and require ref — the content that
+//     left. A mismatch discards the copy and leaves the original alone.
+//  3. Force the copy onto the destination disk (settleOnDisk). Reading it
+//     back proves its bytes, but from the NAS's memory.
+//  4. Put the copy in place (claimFromStaging: a rename on the destination's
+//     filesystem, " (n)" on a name clash, never an overwrite), and force
+//     that rename onto the disk too.
+//  5. Retire the original (retireOriginal).
 //
-// It returns the name the copy landed under whenever step 3 completed, even
-// when step 4 then failed — the copy IS at the destination, and the caller
-// records it as one this app put there. An error from steps 1–3 is a plain
-// error and the original is untouched; from step 4 it is plain when the
+// It returns the name the copy landed under whenever step 4's rename
+// completed, even when a later step failed — the copy IS at the destination,
+// and the caller records it as one this app put there. An error before that
+// is a plain error and the original is untouched; after it, it is plain when the
 // original is still at its path (both copies exist) and movedButError when it
 // is not.
 func transitViaFS(s *fsSession, cp, srcShare, outShare, outFS string, want entIdent, ref transitRef, note func(string)) (string, error) {
@@ -301,7 +320,9 @@ func transitViaFS(s *fsSession, cp, srcShare, outShare, outFS string, want entId
 	if err := s.copyOnce(srcShare, tmpShare); err != nil {
 		return "", s.discardCopy(tmpShare, srcShare, want, untouched("File Station could not copy it to the destination ("+err.Error()+")"))
 	}
-	say(" — verifying the copy")
+	if ref.readBack {
+		say(" — verifying the copy")
+	}
 	// The destination may have stored it under another name (mayBeRenamed).
 	// The staging folder is this request's alone, so when the name it was
 	// sent under is not there, its one entry is the copy.
@@ -313,7 +334,9 @@ func transitViaFS(s *fsSession, cp, srcShare, outShare, outFS string, want entId
 		base = got
 	}
 	staged := filepath.Join(tmpFS, base)
-	if ref.isDir {
+	switch {
+	case !ref.readBack:
+	case ref.isDir:
 		got, merr := takeManifest(staged, true)
 		if merr != nil {
 			return "", s.discardCopy(tmpShare, srcShare, want, untouched(readBackFailure(merr)))
@@ -324,7 +347,7 @@ func transitViaFS(s *fsSession, cp, srcShare, outShare, outFS string, want entId
 			}
 			return "", s.discardCopy(tmpShare, srcShare, want, untouched("the copy at the destination does not match the original — the data was damaged in transit"))
 		}
-	} else {
+	default:
 		h, herr := verifyRead(staged)
 		if herr != nil {
 			return "", s.discardCopy(tmpShare, srcShare, want, untouched(readBackFailure(herr)))
@@ -332,6 +355,13 @@ func transitViaFS(s *fsSession, cp, srcShare, outShare, outFS string, want entId
 		if h != ref.hash {
 			return "", s.discardCopy(tmpShare, srcShare, want, untouched("the copy at the destination does not match the original — the data was damaged in transit"))
 		}
+	}
+	// Forced onto its disk while it is still in the staging folder, so a copy
+	// that cannot be is discarded with the original untouched; the rename
+	// that puts it in place is forced out after it.
+	say(" — saving the copy to disk")
+	if serr := settleOnDisk(staged); serr != nil {
+		return "", s.discardCopy(tmpShare, srcShare, want, untouched(settleFailure(serr)))
 	}
 	say("")
 
@@ -355,6 +385,9 @@ func transitViaFS(s *fsSession, cp, srcShare, outShare, outFS string, want entId
 		return "", untouched("File Station's answer was lost while putting the verified copy in place — check " + outShare + " for it")
 	}
 	s.track.placed(outShare + "/" + name)
+	if serr := settleOnDisk(filepath.Join(outFS, name)); serr != nil {
+		return name, keptBoth(settleFailure(serr))
+	}
 	return name, s.retireOriginal(srcShare, cp, want, ref)
 }
 

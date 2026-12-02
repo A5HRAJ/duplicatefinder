@@ -18,16 +18,21 @@ func TestDestinationFillingUpMidMoveLosesNothing(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		code    int  // what File Station answers
-		verify  bool // verified moves across filesystems copy, check, then retire
+		verify  bool // whether the copy is read back
+		transit bool // across filesystems: copy into staging, save, then retire
 		partial bool // whether the direct attempt's incomplete copy is still at the name
 	}{
-		{"no space, unverified", 416, false, true},
-		{"generic failure, unverified", 1000, false, true},
-		{"no space, verified", 416, true, false},
-		{"generic failure, verified", 1000, true, false},
+		{"no space, direct move", 416, false, false, true},
+		{"generic failure, direct move", 1000, false, false, true},
+		{"no space, unverified across disks", 416, false, true, false},
+		{"generic failure, unverified across disks", 1000, false, true, false},
+		{"no space, verified across disks", 416, true, true, false},
+		{"generic failure, verified across disks", 1000, true, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			forceTransit(t)
+			if tc.transit {
+				forceTransit(t)
+			}
 			f, sess := newMoveVerifyFake(t)
 			dest := filepath.Join(f.root, "dest")
 			os.Mkdir(dest, 0o755)

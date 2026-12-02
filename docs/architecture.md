@@ -395,24 +395,31 @@ move began and is taken once File Station refuses it, the report says an
 incomplete copy may be there; that file is not deleted, since another writer
 may have taken the name.
 
-A verified move that leaves one filesystem for another — another volume, a
-USB disk, a remote folder mounted in a share, or another shared folder on
-Btrfs, where each is its own subvolume (`server/transit.go`) — does not use
-`remove_src`, because File Station's move there is copy-then-delete and a
-check run afterwards could only report damage once the original was gone.
-Instead the entry is copied into a staging folder at the destination, the
-copy is read back and must reproduce the content that left (a file's hash; a
-junk-only folder's every entry), and only then is it put in place and the
-original retired: renamed to a hidden name beside itself — one atomic step
-that takes it out of reach of anything still writing to its path — re-checked
-against what was verified, and deleted. A copy that does not match is
+A move that leaves one filesystem for another — another volume, a USB disk,
+a remote folder mounted in a share, or another shared folder on Btrfs, where
+each is its own subvolume (`server/transit.go`) — does not use `remove_src`.
+File Station's move there is copy-then-delete: a check run afterwards could
+only report damage once the original was gone, and the original is deleted
+while the copy may still be only in the NAS's memory, so a power cut loses
+both (measured on a DS124 with an exFAT USB disk). Instead the entry is
+copied into a staging folder at the destination; with Verify on, the copy is
+read back and must reproduce the content that left (a file's hash; a
+junk-only folder's every entry). The copy is then forced onto its disk
+(`server/settle.go`: a flush of the whole destination filesystem, since on
+FAT-family disks a file's folder entry is separate from its data, then a
+sync of the copy itself so a failed write is reported), put in place, the
+rename forced out too, and only then is the original retired: renamed to a
+hidden name beside itself — one atomic step that takes it out of reach of
+anything still writing to its path — re-checked against what was recorded,
+and deleted. A copy that does not match, or cannot be confirmed as saved, is
 discarded and the original is untouched; an original that changed meanwhile
-is put back under its own name and both copies are reported. The one
-recursive delete in the package belongs to this flow and only ever removes a
-staging folder whose original is confirmed in place, or a retired original
-folder that has just been compared entry by entry with its verified copy.
-Unverified moves, and verified moves within one filesystem, stay a single
-File Station move: no byte of the latter travels.
+is put back under its own name and both copies are reported. Flushing needs
+the copy opened, so the package user needs read access to the destination
+share whether or not Verify is on. The one recursive delete in the package
+belongs to this flow and only ever removes a staging folder whose original
+is confirmed in place, or a retired original folder that has just been
+compared entry by entry with its copy. A move within one filesystem stays a
+single File Station move: it is a rename, and no byte of it travels.
 
 In preserve mode the batch's tool folder is allocated lazily, once per
 request, after the first file has cleared every check, so an all-refused

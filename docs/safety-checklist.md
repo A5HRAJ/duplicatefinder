@@ -23,9 +23,9 @@ short was fixed then. The other lines still need that check.
 
 **One thing to know first:** the app never deletes your files. It moves
 them into a folder you pick, and you decide later whether to delete that
-folder. The one exception is a move between disks with Verify on: the
-original is deleted only once its copy has been checked at the other end
-(section F).
+folder. The one exception is a move between disks: the original is
+deleted only once its copy is saved on the other disk, and with Verify on,
+checked there too (section F).
 
 ---
 
@@ -120,7 +120,7 @@ would take away the only copy of something.
 |---|---|---|---|
 | F1 | Remove its own temporary folders only when they're empty (DSM refuses otherwise) | ✅ | `TestStagingCleanupNeverDeletesAFileLeftBehind`; DSM's refusal measured on the NAS for 1.1.4 |
 | F2 | Use its one "delete folder and everything in it" only on a copy proven spare | ✅ | `TestTransit*` |
-| F3 | If stopped between hiding an original and deleting it, say where the hidden original is | 🟡 | Simulation only (`TestTransit*` checks the `.dupfinder-del-` name). Never tested with a real stop at that exact moment |
+| F3 | If stopped between hiding an original and deleting it, say where the hidden original is | 🟡 | Simulation (`TestTransit*` checks the `.dupfinder-del-` name). On the DS124 on 2026-11-29 (1.1.14 test build): the app was frozen and killed the instant an original took its hidden name, during a checked move to a USB disk. After the restart the hidden original and the copy were both whole, the report named where the copy is and said to look for a `.dupfinder-del-` name, and a scan offered neither. The app leaves the hidden original for you to sort out; it doesn't tidy it up itself |
 | F4 | Never overwrite an earlier report when exporting | ✅ | `TestExportViaFSCollisionRenames`, smoke "second export steps to a (1) name" |
 
 ## G. Interruptions
@@ -128,14 +128,14 @@ would take away the only copy of something.
 | # | The app must… | | Proof |
 |---|---|---|---|
 | G1 | When the package is stopped mid-move, keep the records and report what moved, what was in flight and what wasn't reached | ✅ | `TestReplay*`, audit "a move cut short by a stop"; checked on the NAS for 1.1.10; a file stopped on its last hop out of a hidden holding folder is reported at both places it can be (`TestReplayNamesTheHoldingFolderOfAFileCutShortOnItsLastHop`; added 2026-11-17) |
-| G2 | Survive a power cut or crash mid-move with no warning: the same promise as G1, without the few seconds' grace | 🟡 | Each file's destination is written to disk before the file moves (`TestMoveRecordsWhereItWillLandBeforeFileStationMovesIt`, `TestJournalCutOffMidLineIsNotDamage`). Never tested with a real hard kill |
+| G2 | Survive a power cut or crash mid-move with no warning: the same promise as G1, without the few seconds' grace | 🟡 | Each file's destination is written to disk before the file moves (`TestMoveRecordsWhereItWillLandBeforeFileStationMovesIt`, `TestJournalCutOffMidLineIsNotDamage`). On the DS124 on 2026-11-29 (1.1.14 test build), a crash (the app killed outright 20 s into a checked move of 30 files to a USB disk) lost nothing, and the report after the restart was exact. It left an empty hidden holding folder in the destination that nothing reported. **A power cut LOST FILES**: the NAS was reset instantly 15 s into a checked move of 19 files to an exFAT USB disk, and 4 files were gone from both places while the report listed them as moved. The check reads the copy back from the NAS's memory, and the original's deletion reaches the NAS's own disk before the copy reaches the USB disk. Fixed for checked moves on 2026-11-30: the copy is now forced onto its disk (and the disk asked to confirm it) before the original is deleted, and if that can't be confirmed both copies are kept (`TestTransitSavesTheCopyToDiskBeforeRemovingTheOriginal`, `TestTransitKeepsTheOriginalWhenTheCopyCannotBeSaved`, `TestTransitFolderIsSavedToDiskBeforeItsOriginalGoes`). The same reset repeated on a 1.1.14 test build lost nothing: the 4 files reported moved were whole on the USB disk and the rest were still at the source, and the next scan offered only the originals. With Verify off, moves between disks used DSM's own move, which deletes the original before the copy is on the disk: the same reset during a 40-file move to the USB disk lost 4 files on 2026-11-30. Fixed the same day: Verify-off moves between disks now take the same copy, save, delete route, skipping only the read-back (`TestUnverifiedTransitCopiesSavesThenRemovesWithoutReadingBack`, `TestTransitKeepsBothWhenThePlacedCopyCannotBeSaved`). The same reset repeated on a 1.1.14 test build lost nothing: 4 files moved and whole on the USB disk, 36 still at the source, the file caught mid-move whole in the hidden holding folder with its original still in place, and the report after the restart said exactly that. Partly proven only because a real power cut can only be tested by hand on the NAS |
 | G3 | Keep following a move when DSM's reply goes missing, never giving up on it or reporting a false failure | ✅ | `TestLostProgressReplyDoesNotAbandonARunningMove`, `TestLostStartReply*`; also when the move goes through a hidden holding folder because the name is taken: an answer lost with the original still in place is reported as "may still arrive", the holding folder is kept for it, and where it would land is recorded (`TestLostStartReplyOfAStagedMoveIsUnsettled`; until 2026-11-28 it said "nothing was moved" while File Station could still finish the move) |
-| G4 | Lose nothing if a USB disk is unplugged mid-move | 🟡 | Safe by design (the original stays until its copy is checked). Never tested |
+| G4 | Lose nothing if a USB disk is unplugged mid-move | 🟡 | Safe by design (the original stays until its copy is checked). On the DS124 on 2026-11-29 (1.1.14 test build): the USB disk was cut off by the kernel 50 MB into a checked 300 MB move. The app answered that the copy couldn't be read back, nothing was moved and the original was untouched, which was true byte for byte. The report said the same, and the next scan offered the file again. Only an empty hidden holding folder was left on the disk once it came back. Unchecked moves weren't tried |
 | G5 | Lose nothing if the destination fills up mid-move (something else writing to it) | ✅ | `TestDestinationFillingUpMidMoveLosesNothing`; audit "the destination fills up mid-move": verified or not, with "no space left" or a bare failure code, the original stays byte for byte, stays listed, is never taken for a moved copy, and the report says where any incomplete copy is. Until 2026-11-17 an unverified move could report the file "parked" and drop it from the list while the original never left. Since 2026-11-17 a cut-short copy is removed only under the file's own name or the name a USB disk gives it (`TestOnlyTheFilesOwnCutShortCopyIsRemoved`), and a lost answer while looking into the staging folder does not report the file as parked (`TestALostLookIntoStagingDoesNotCallTheFileParked`). File Station's own behaviour when a disk fills is simulated, not measured |
 | G6 | Set aside a damaged results file instead of overwriting it, keeping the move records | ✅ | `TestDamagedResultsSetAsideRecordsKept`, `TestDamagedJournalWarnsAndIsKept` |
 | G7 | Resume a stopped scan only with identical settings, never reusing old fingerprints otherwise | ✅ | `TestResumeMatchesExactRequestOnly`, release-gate resume checks |
 | G8 | Tell you when results couldn't be saved | ✅ | smoke "a failed save is announced"; a failed save is never hidden by another warning shown after it (smoke "a move report says everything, once"; added 2026-11-17); audit "a save that fails is announced": a real failed save, read back from the daemon's state |
-| G9 | Keep the move records through a package upgrade | 🟡 | Checked by hand on the DS916+ at every release. No automated test |
+| G9 | Keep the move records through a package upgrade | 🟡 | Checked by hand on the DS916+ at every release. On the DS124 on 2026-11-29: DSM's full upgrade sequence (same-version `synopkg install`) left the app's move history, its backup and the last move report byte-for-byte unchanged. The report still opened, and with the destination's own record hidden, the moved files were still recognised from the history alone (with the history wiped too, all were offered). No automated test |
 
 ## H. Hardware
 
@@ -155,7 +155,7 @@ would take away the only copy of something.
 
 ---
 
-## Tally (2026-11-17)
+## Tally (2026-11-30)
 
 | | Count |
 |---|---|

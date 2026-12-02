@@ -242,19 +242,68 @@ func TestVerifiedMoveOnOneFilesystemDoesNotCopy(t *testing.T) {
 	}
 }
 
-// Unverified moves keep File Station's single move whatever the filesystems:
-// the user chose not to pay for the check.
-func TestUnverifiedTransitIsASingleMove(t *testing.T) {
+// Unverified moves across filesystems take the same copy, save, retire
+// route — File Station's own move deletes the original before the copy is on
+// its disk — but the copy is not read back: the user chose not to pay for
+// the check, so a copy damaged on its way goes unnoticed, as the Verify ⓘ
+// says.
+func TestUnverifiedTransitCopiesSavesThenRemovesWithoutReadingBack(t *testing.T) {
 	forceTransit(t)
 	f, sess := newMoveVerifyFake(t)
 	os.Mkdir(filepath.Join(f.root, "dest"), 0o755)
 	p, want, _ := mkMoveFile(t, f, "a.bin")
-	if err := execMoveFS(sess, p, p, "/Backups/dest", filepath.Join(f.root, "dest"),
-		[]entIdent{want}, nil, false, nil); err != nil {
+	f.afterCopy = func(dest string) { // damaged on its way: not looked for
+		fh, _ := os.OpenFile(dest, os.O_WRONLY, 0)
+		fh.WriteAt([]byte{0x00}, 70*1024)
+		fh.Close()
+	}
+	var origAtSettle []bool
+	old := settleOnDisk
+	settleOnDisk = func(path string) error {
+		_, err := os.Stat(p)
+		origAtSettle = append(origAtSettle, err == nil)
+		return settleCopy(path)
+	}
+	t.Cleanup(func() { settleOnDisk = old })
+	at, err := execMoveFSAt(sess, p, p, "/Backups/dest", filepath.Join(f.root, "dest"),
+		[]entIdent{want}, nil, false, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if f.copies != 0 {
-		t.Fatalf("an unverified move made %d copies", f.copies)
+	if f.copies != 1 {
+		t.Fatalf("an unverified move across disks must copy first, made %d copies", f.copies)
+	}
+	if len(origAtSettle) != 2 || !origAtSettle[0] || !origAtSettle[1] {
+		t.Fatalf("the copy must be saved to disk, staged and placed, before the original goes: %v", origAtSettle)
+	}
+	if _, serr := os.Stat(at); serr != nil {
+		t.Fatalf("the copy is not at %s: %v", at, serr)
+	}
+	if _, serr := os.Stat(p); !os.IsNotExist(serr) {
+		t.Fatal("the original must be removed once its copy is saved")
+	}
+	if l := leftovers(t, f.root); len(l) != 0 {
+		t.Fatalf("staging or retirement entries left behind: %v", l)
+	}
+}
+
+// Across filesystems an unverified folder move is held to the same rule as a
+// verified one: a real file arriving in the folder keeps it where it is.
+func TestUnverifiedTransitFolderThatGainedAFileIsKept(t *testing.T) {
+	forceTransit(t)
+	f, sess := newMoveVerifyFake(t)
+	os.Mkdir(filepath.Join(f.root, "dest"), 0o755)
+	d, want := mkJunkFolder(t, f, "junk")
+	f.afterMove = func(string) { // the final hop into place
+		os.WriteFile(filepath.Join(d, "x.tmp"), []byte("rewritten meanwhile"), 0o644)
+	}
+	_, err := execMoveFSAt(sess, d, d, "/Backups/dest", filepath.Join(f.root, "dest"),
+		[]entIdent{want}, nil, false, nil)
+	if err == nil || !strings.Contains(err.Error(), "both copies now exist") {
+		t.Fatalf("a folder that changed must be kept beside its copy, got %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(d, "x.tmp")); string(got) != "rewritten meanwhile" {
+		t.Fatalf("the changed folder must be back under its own name, got %q", got)
 	}
 }
 

@@ -298,8 +298,9 @@ echo "== the destination fills up mid-move"
 # Something else fills the destination partway through: the mock writes half
 # of each file there and fails the copy, with File Station's "no space left"
 # code or with the bare failure code. Verified or not, the original stays
-# byte for byte, its row stays listed and is not taken for a moved copy, no
-# staging folder is left, and the report says where any incomplete copy is.
+# byte for byte, its row stays listed and is not taken for a moved copy, and
+# no incomplete copy or staging folder is left: across disks every move
+# copies into a staging folder first, and a copy that failed is removed.
 sha() { python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"; }
 for f in g5-fills-dest g5-fills-dest-generic; do
 	python3 -c 'import os,sys; open(sys.argv[1],"wb").write(os.urandom(256*1024))' "$SHARE/$f.bin"
@@ -314,16 +315,11 @@ for verify in true false; do
 import json,sys
 r=json.load(sys.stdin); verify=sys.argv[1]=="true"; name=sys.argv[2]
 e=r["errors"][0]["error"] if len(r.get("errors") or [])==1 else ""
-ok=not r.get("moved") and "original" in e and "parked" not in e
-if not verify: ok=ok and ("incomplete copy at /usbshare1/"+name+".bin") in e
+ok=not r.get("moved") and "original is untouched" in e and "parked" not in e
 sys.exit(0 if ok else 1)' "$verify" "$f" || fail "a move onto a destination that filled up (verify $verify, $f) was not reported as not done: $r"
 		[ "$(sha "$SHARE/$f.bin")" = "$([ $f = g5-fills-dest ] && echo "$sum1" || echo "$sum2")" ] || fail "the original changed or left (verify $verify, $f)"
 		[ -z "$(find "$USB/usbshare" -name '.dupfinder-*')" ] || fail "a staging folder was left behind: $(find "$USB/usbshare")"
-		if [ "$verify" = true ]; then
-			[ -e "$USB/usbshare/$f.bin" ] && fail "a verified move left an incomplete copy at the destination"
-		else
-			rm "$USB/usbshare/$f.bin" || fail "fixture: the mock left no incomplete copy"
-		fi
+		[ -e "$USB/usbshare/$f.bin" ] && fail "a move (verify $verify) left an incomplete copy at the destination"
 	done
 done
 api GET '/api/results?tool=duplicates' | grep -q 'g5-fills-dest-generic.bin' || fail "the row of a file that never left was dropped"
