@@ -85,6 +85,9 @@ type moveVerifyFake struct {
 	// falseDelete, when it returns true for a path, answers its Delete as
 	// done without deleting anything: DSM on a damaged disk.
 	falseDelete func(path string) bool
+	// away makes the share's disk unplugged: DSM drops the shared folder,
+	// and every lookup in it, the share itself included, finds nothing.
+	away bool
 }
 
 type fakeTask struct {
@@ -217,7 +220,7 @@ func newMoveVerifyFake(t *testing.T) (*moveVerifyFake, *fsSession) {
 				files := make([]map[string]any, 0, len(paths))
 				for _, p := range paths {
 					st, err := os.Stat(f.real(p))
-					if err != nil {
+					if err != nil || f.away {
 						files = append(files, map[string]any{"path": p, "code": 408})
 						continue
 					}

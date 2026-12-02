@@ -20,6 +20,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 const tidyFile = "tidy.json"
@@ -222,9 +223,14 @@ func (s *Server) tidyUp(sess *fsSession) {
 // and is not looked at again. The delete is recursive=false besides: DSM
 // refuses a folder that is not empty.
 //
-// A folder File Station cannot find is settled only while the folder it was
-// made in can be seen: a disk that was unplugged mid-move brings its staging
-// folder back when it is plugged in again.
+// A folder File Station cannot find is settled once its disk is known to be
+// there: a disk that was unplugged mid-move brings its staging folder back
+// when it is plugged in again, so while neither the folder nor the one it was
+// made in can be seen, the shared folder decides. DSM drops a USB disk's
+// shared folder while the disk is away; once File Station lists it again,
+// a staging folder still missing is gone for good — on a DS124, an exFAT
+// disk unplugged mid-move came back without the destination folder itself,
+// made moments before and never written out.
 func tidyStaging(sess *fsSession, it tidyItem) bool {
 	share := it.Staging
 	there, _, err := sess.statShare(share)
@@ -232,7 +238,12 @@ func tidyStaging(sess *fsSession, it tidyItem) bool {
 		return false // its disk may be away; try again next time
 	}
 	if !there {
-		return it.StagingFS == "" || !stagingRemains(it.StagingFS)
+		if it.StagingFS == "" || !stagingRemains(it.StagingFS) {
+			return true
+		}
+		root := shareTop(share)
+		back, _, rerr := sess.statShare(root)
+		return root != "" && rerr == nil && back
 	}
 	empty, err := sess.folderIsEmpty(share)
 	if err != nil {
@@ -248,6 +259,16 @@ func tidyStaging(sess *fsSession, it tidyItem) bool {
 	}
 	log.Printf("removed the empty staging folder %s left by an earlier move", share)
 	return true
+}
+
+// shareTop is the shared folder a share-space path lies in, "/usbshare1" for
+// "/usbshare1/Backup/.dupfinder-tmp-1"; "" for a path that names none.
+func shareTop(share string) string {
+	parts := strings.SplitN(share, "/", 3)
+	if len(parts) < 2 || parts[0] != "" || parts[1] == "" {
+		return ""
+	}
+	return "/" + parts[1]
 }
 
 // stillThere reports whether File Station still lists share after a delete

@@ -2796,6 +2796,26 @@ Ext.namespace('SYNO.SDS.DuplicateFinder');
 		// panel of its own fixed height: how many lines it takes depends on
 		// the service user's name and on DSM's font, and a fixed height cut
 		// its last words off ("then a new scan.") on a NAS where it took three.
+		// What to do about a scan's issues, one sentence per kind present: a
+		// refused location needs the package user's grant; a file whose read
+		// failed (a disk unplugged mid-scan, for one) was left out of the
+		// comparison. Permissions advice for a read error sent people looking
+		// for a grant that was never missing. who is passed in as the caller
+		// needs it (escaped for HTML or not).
+		issueAdvice: function (errors, who) {
+			var refused = false, unread = false;
+			Ext.each(errors || [], function (e) {
+				var s = String(e);
+				if (/permission denied/i.test(s)) refused = true;
+				if (s.indexOf(': could not be read, so it was not compared') >= 0) unread = true;
+			});
+			var out = [];
+			if (refused) out.push('A location that could not be read needs ' + who +
+				' granted access under Control Panel → Shared Folder → Edit → Permissions → System internal user, then a new scan.');
+			if (unread) out.push('A file that could not be read was left out of the comparison, so its copies may be missing from the results — scan again once it can be read.');
+			return out;
+		},
+
 		openIssuesDialog: function (tool) {
 			var res = this.state.results[tool];
 			if (!res || !res.errors || !res.errors.length) return null;
@@ -2803,8 +2823,7 @@ Ext.namespace('SYNO.SDS.DuplicateFinder');
 			var who = this.state.serviceUser ? 'the "' + esc(this.state.serviceUser) + '" user' : "the package's user";
 			var rows = [];
 			Ext.each(res.errors, function (e) { rows.push('<div class="df-issue">' + esc(String(e)) + '</div>'); });
-			var lead = fmtCount(n) + (n === 1 ? ' issue' : ' issues') + ' from the last scan. A location that could not be read needs ' + who +
-				' granted access under Control Panel → Shared Folder → Edit → Permissions → System internal user, then a new scan.';
+			var lead = [fmtCount(n) + (n === 1 ? ' issue' : ' issues') + ' from the last scan.'].concat(this.issueAdvice(res.errors, who)).join(' ');
 			var win = new UxModal({
 				owner: this,
 				title: 'Scan Issues — ' + (TOOL_NAME[tool] || tool),
@@ -3516,9 +3535,10 @@ Ext.namespace('SYNO.SDS.DuplicateFinder');
 				var first = String(res.errors[0]);
 				if (first.length > 90) first = first.substring(0, 90) + '…';
 				var who = this.state.serviceUser ? 'the "' + this.state.serviceUser + '" user' : "the package's user";
+				var advice = this.issueAdvice(res.errors, who).join(' ');
 				parts.push(res.errors.length + (res.errors.length === 1 ? ' issue' : ' issues') +
-					': ' + first + ' — a location that could not be read needs ' + who + ' granted access under Control Panel → Shared Folder → Edit → Permissions → System internal user' +
-					(res.errors.length > 1 ? '; the summary bar links to the full list' : ''));
+					': ' + first + (advice ? ' — ' + advice : '') +
+					(res.errors.length > 1 ? ' The summary bar links to the full list.' : ''));
 			}
 			if (res.truncated) {
 				var tr = res.truncated;

@@ -328,10 +328,12 @@ func TestStagingFolderOnAnUnpluggedDiskIsRemovedWhenItComesBack(t *testing.T) {
 	if len(s.tidy) != 1 {
 		t.Fatalf("a staging folder whose disk is away must be noted: %+v", s.tidy)
 	}
+	f.away = true
 	s.tidyUp(sess)
 	if len(s.tidy) != 1 {
 		t.Fatalf("the note must stay while the disk is away: %+v", s.tidy)
 	}
+	f.away = false
 	os.MkdirAll(stg, 0o755) // the disk is back, with the folder on it
 	s.tidyUp(sess)
 	if _, err := os.Lstat(stg); !os.IsNotExist(err) {
@@ -339,6 +341,32 @@ func TestStagingFolderOnAnUnpluggedDiskIsRemovedWhenItComesBack(t *testing.T) {
 	}
 	if len(s.tidy) != 0 {
 		t.Errorf("settled: %+v", s.tidy)
+	}
+}
+
+// A disk that comes back without the folder the staging folder was made in —
+// made moments before it was unplugged, and never written out — settles the
+// note: nothing of it can come back any more.
+func TestStagingFolderWhoseFolderNeverCameBackIsSettled(t *testing.T) {
+	f, sess := newMoveVerifyFake(t)
+	stg := filepath.Join(f.root, "usb", "dest", ".dupfinder-tmp-1")
+	s := &Server{varDir: t.TempDir(), results: map[string]*toolResult{}}
+	s.noteLeftovers(&batchLeft{staging: []stagingLeft{{share: "/Backups/usb/dest/.dupfinder-tmp-1", fs: stg}}})
+	if len(s.tidy) != 1 {
+		t.Fatalf("a staging folder whose disk is away must be noted: %+v", s.tidy)
+	}
+	f.away = true
+	s.tidyUp(sess)
+	if len(s.tidy) != 1 {
+		t.Fatalf("the note must stay while the disk is away: %+v", s.tidy)
+	}
+	f.away = false // back, but without usb/dest
+	s.tidyUp(sess)
+	if len(s.tidy) != 0 {
+		t.Errorf("the disk is back and the folder with it is gone: the note is settled, got %+v", s.tidy)
+	}
+	if shareTop("/usbshare1/a/b") != "/usbshare1" || shareTop("/usbshare1") != "/usbshare1" || shareTop("") != "" || shareTop("x/y") != "" {
+		t.Error("shareTop")
 	}
 }
 

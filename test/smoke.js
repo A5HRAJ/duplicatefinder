@@ -543,7 +543,24 @@ async function waitForLoadAfter(win, seqBefore, min, tries) {
       !!lead && /then a new scan\./.test(lead.textContent) &&
       !!leadBody && leadBody.querySelectorAll('.df-issue').length === 3 &&
       !!leadPanel && leadPanel.autoScroll === true && !leadPanel.initialConfig.height);
+    check('a refused location is told how to grant access',
+      !!lead && /System internal user/.test(lead.textContent));
     if (dlg) dlg.close();
+    // A file whose read failed is not a missing grant: the explanation says
+    // it was left out of the comparison, and nothing about permissions.
+    win.state.results[t0] = Object.assign({}, saved, { errors: ['/v/a.bin: could not be read, so it was not compared with other files — input/output error'] });
+    const dlg2 = win.openIssuesDialog(t0);
+    await sleep(60);
+    const lead2 = dlg2 && dlg2.getEl() ? dlg2.getEl().dom.querySelector('.df-issues-lead') : null;
+    check('an unreadable file is explained as left out, with no permissions advice',
+      !!lead2 && /left out of the comparison/.test(lead2.textContent) && !/Permissions/.test(lead2.textContent));
+    if (dlg2) dlg2.close();
+    win.announceScanIssues(t0);
+    await sleep(20);
+    check('the scan toast gives the same explanation',
+      /left out of the comparison/.test(window.__lastToastText || '') && !/Permissions/.test(window.__lastToastText || ''));
+    win.dismissToast();
+    win.state.results[t0] = Object.assign({}, saved, { errors: ['/v/<img src=x onerror=1>: permission denied', '/v/b: permission denied', '… and 3 more locations could not be read'] });
     // A failed state save rides on the completion toast.
     win.state.saveError = 'results could not be saved to disk (no space) — they will be lost when the package restarts';
     win.announceScanIssues(t0);

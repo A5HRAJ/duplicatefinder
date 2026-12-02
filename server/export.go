@@ -26,11 +26,10 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad request body")
 		return
 	}
-	destH, _, destShare, sess, ok := s.vetDestination(w, r, req.Dest)
+	_, destShare, sess, ok := s.vetDestination(w, r, req.Dest)
 	if !ok {
 		return
 	}
-	defer destH.Close()
 	// The upload targets the canonical (vetted) destination; destClean only
 	// names the written file back to the client in the path form it sent.
 	destClean := filepath.Clean(req.Dest)

@@ -95,11 +95,10 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 		writeReplaced(w)
 		return
 	}
-	destH, destCanon, destShare, sess, ok := s.vetDestination(w, r, req.Dest)
+	destCanon, destShare, sess, ok := s.vetDestination(w, r, req.Dest)
 	if !ok {
 		return
 	}
-	defer destH.Close()
 	// A destination inside a mount of this NAS's own shared folder puts the
 	// files somewhere else than the path the app records for them.
 	if sm, in := findSelfMounts().under(destCanon); in {
@@ -766,21 +765,17 @@ func (s *Server) moveOne(v *moveVet, batch func() (string, error), sess *fsSessi
 	if !allowedPath(src) {
 		return "", "", false, errors.New("outside allowed volumes")
 	}
-	// Pin the source's parent (src itself may be a symlink; the move takes
-	// the link, never what it points at) and derive the canonical path from
-	// the pinned handle: the guards below AND the File Station move all act
-	// on that one canonical path, so the vetted path and the executed path
-	// are never two different strings, and a parent swapped for a symlink
-	// after the checks cannot redirect the operation to files living
-	// elsewhere. (File Station is an external process, so the handle itself
-	// cannot carry the move — acting on the handle's canonical path is the
-	// strongest available guarantee.)
-	parentH, err := dirhandle.Open(filepath.Dir(src))
-	if err != nil {
-		return "", "", false, errors.New("cannot resolve path")
-	}
-	defer parentH.Close()
-	pCanon, err := parentH.Canon()
+	// Resolve the source's parent (src itself may be a symlink; the move
+	// takes the link, never what it points at) to the canonical path read
+	// off the opened folder: the guards below AND the File Station move all
+	// act on that one canonical path, so the vetted path and the executed
+	// path are never two different strings, and a parent swapped for a
+	// symlink after the checks cannot redirect the operation to files living
+	// elsewhere. (File Station is an external process, so a handle cannot
+	// carry the move — acting on the canonical path is the strongest
+	// available guarantee, and the folder is not held open meanwhile: on a
+	// USB disk being unplugged, DSM stops any process that holds it.)
+	pCanon, err := dirhandle.Resolve(filepath.Dir(src))
 	if err != nil {
 		return "", "", false, errors.New("cannot resolve path")
 	}

@@ -643,6 +643,7 @@ func (s *Server) scanContent(req ScanReq, sess *fsSession, cancel chan struct{},
 		return outcome
 	}
 	res.Groups, res.Truncated = acc.final(s, dupFileCap, cancel)
+	res.Errors = append(res.Errors, acc.unreadableErrors()...)
 	m := req.Match
 	res.Match = &m
 	// The conflicting-files pass, over its own candidates. It runs after the

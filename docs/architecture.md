@@ -96,7 +96,13 @@ can be told from copies, and so is what the file occupies on disk (`physOf`:
 actually free. Unreadable locations are
 collected into the scan's error list, bounded at 20,000 entries (the figure
 the flat tools' lists use) plus a line saying how many more there were; the
-app lists every one.
+app lists every one. A file whose content cannot be read while the duplicates
+scan compares it (`groupTop.noteUnreadable`) goes on the same list with its
+reason, under the same bound: it cannot be grouped, and neither can the copy
+it would have matched, so leaving it out in silence would read as "no
+duplicates here". The app's explanation above the list fits what is on it:
+the permissions grant for a refused location, "left out of the comparison"
+for a failed read.
 
 ### Duplicates
 
@@ -304,7 +310,10 @@ byte (a folder: every entry); anything else puts it back under its own name,
 and the latest report is updated if it is still that move's. A delete is
 believed only once its target is gone: DSM can answer that a delete succeeded
 when the disk refused it (an exFAT disk unplugged mid-write), and the item
-stays listed until the disk lets it go.
+stays listed until the disk lets it go. A holding folder that cannot be
+found is kept while its disk may be away (neither it nor its parent can be
+seen) and settled once File Station lists the shared folder again: a disk
+can come back without folders made moments before it was unplugged.
 
 `var/scan.interrupted` records a scan in flight: its tools, generation and
 normalized request. Found at daemon start it means the scan died, and the app
@@ -329,12 +338,18 @@ symlink-resolved paths so an alias cannot slip past a prefix test:
    key.
 2. No scan may be running (checked cheaply before the destination round trip
    and again, authoritatively, after the lock is taken).
-3. The destination is pinned, resolved and checked for containment in the
-   volumes, then mapped to File Station's share space through the session's
+3. The destination is opened, resolved from the opened folder and closed again
+   at once (`dirhandle.Resolve`), then checked for containment in the
+   volumes and mapped to File Station's share space through the session's
    share table, which is fetched from File Station and never derived by
    string surgery (external shares mount under a directory that differs from
    their name). A destination inside a reference folder is refused: nothing
    leaves a reference folder and nothing is moved into one.
+   Nothing after this acts through an open folder — every step goes through
+   File Station by the resolved path — so none is held open during the
+   batch: DSM's unmount of a USB disk that is unplugged stops every process
+   holding something open on it, and a held destination once stopped the
+   daemon that way. Each source's folder is resolved the same way.
    Before anything is created, DSM is asked which folders a sync service
    keeps in step elsewhere (Hybrid Share and ShareSync flags on the shared
    folders, Cloud Sync's tasks, Synology Drive's team folders). Those

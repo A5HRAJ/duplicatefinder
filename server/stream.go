@@ -25,6 +25,7 @@ import (
 	"dupfinder/internal/dirhandle"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/fnv"
 	"io"
 	"math"
@@ -32,6 +33,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -648,6 +650,11 @@ type groupTop struct {
 	gs            []rawGroup
 	droppedGroups int
 	droppedFiles  int
+	// unreadable lists the candidates whose content could not be read, so
+	// could not be compared: hashing runs in parallel, hence its own lock.
+	umu            sync.Mutex
+	unreadable     []string
+	unreadableMore int
 }
 
 func newGroupTop(budget int) *groupTop {
@@ -687,6 +694,45 @@ func (t *groupTop) add(g rawGroup) {
 // noteSkipped records files a scan never examined at all (the window caps),
 // so they show up in the same truncation report as everything else dropped.
 func (t *groupTop) noteSkipped(n int) { t.droppedFiles += n }
+
+// noteUnreadable records a candidate whose content could not be read. It
+// cannot be grouped — and neither can the copy it might have matched, which
+// then looks unique — so the scan must say so: on a DS124, a USB disk
+// unplugged while a scan read it ended "completed" with no duplicates and no
+// problems, where the disk held two pairs. The list is bounded like the
+// walk's, and the overflow counted.
+func (t *groupTop) noteUnreadable(path string, err error) {
+	t.umu.Lock()
+	defer t.umu.Unlock()
+	if len(t.unreadable) >= walkErrCap {
+		t.unreadableMore++
+		return
+	}
+	t.unreadable = append(t.unreadable, path+": could not be read, so it was not compared with other files — "+readFailure(err))
+}
+
+// unreadableErrors is what the scan reports for the candidates it could not
+// read, in path order.
+func (t *groupTop) unreadableErrors() []string {
+	t.umu.Lock()
+	defer t.umu.Unlock()
+	out := append([]string(nil), t.unreadable...)
+	sort.Strings(out)
+	if t.unreadableMore > 0 {
+		out = append(out, fmt.Sprintf("… and %d more files could not be read", t.unreadableMore))
+	}
+	return out
+}
+
+// readFailure is the reason a read failed, without the path (the report
+// leads with it) or a /proc/self/fd address.
+func readFailure(err error) string {
+	var pe *os.PathError
+	if errors.As(err, &pe) {
+		return pe.Err.Error()
+	}
+	return scrubErr(err, nil).Error()
+}
 
 // sorted returns the kept groups in listing order.
 func (t *groupTop) sorted() []rawGroup {

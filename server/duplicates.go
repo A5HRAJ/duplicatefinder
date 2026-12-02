@@ -232,7 +232,10 @@ func (s *Server) resolveSkewedPrefix(sub *spill, keep func(*spillRec) bool, req 
 // skipNoter is whatever accumulator the current pass is filling. Both groupTop
 // (duplicates) and corruptTop (corrupted files) record the candidates a cap
 // meant were never examined, and hashSubSpill needs nothing else from either.
-type skipNoter interface{ noteSkipped(int) }
+type skipNoter interface {
+	noteSkipped(int)
+	noteUnreadable(path string, err error)
+}
 
 // onRot, when non-nil, is called with each path whose full read here proved
 // deep rot (record() returned true: content moved under an unchanged size and
@@ -251,7 +254,7 @@ func (s *Server) hashSubSpill(src *spill, handles []*dirhandle.Handle, rootOf []
 	if err != nil {
 		return nil, 0, errors.New("cannot create the skew spill file: " + err.Error())
 	}
-	n, unreadable, cached := 0, 0, 0
+	n, cached := 0, 0
 	prev := src.onEach
 	src.onEach = func(done, total int) {
 		s.setProgress(-1, "Comparing file contents… ("+humanCount(done)+" of "+humanCount(total)+")")
@@ -269,7 +272,10 @@ func (s *Server) hashSubSpill(src *spill, handles []*dirhandle.Handle, rootOf []
 			size: r.size, holes: r.holes, mod: time.Unix(r.mod, 0), link: r.link}
 		h, herr := hashFile(f.openContent, 64*1024, cancel)
 		if herr != nil {
-			unreadable++ // it cannot group, but the scan should not pretend it never existed
+			if cancelled(cancel) {
+				return errCancelled
+			}
+			acc.noteUnreadable(f.path, herr) // it cannot group, but the scan must not pretend it never existed
 			if onUnreadable != nil {
 				onUnreadable(f, herr)
 			}
@@ -281,7 +287,10 @@ func (s *Server) hashSubSpill(src *spill, handles []*dirhandle.Handle, rootOf []
 			} else {
 				whole, ferr := hashFile(f.openContent, -1, cancel)
 				if ferr != nil {
-					unreadable++
+					if cancelled(cancel) {
+						return errCancelled
+					}
+					acc.noteUnreadable(f.path, ferr)
 					if onUnreadable != nil {
 						onUnreadable(f, ferr)
 					}
@@ -296,7 +305,6 @@ func (s *Server) hashSubSpill(src *spill, handles []*dirhandle.Handle, rootOf []
 		n++
 		return out.addRaw(r.rootIdx, r.size, r.mod, r.rel, prefixTag(h), r.link, r.holes)
 	})
-	acc.noteSkipped(unreadable)
 	if cached > 0 {
 		s.setProgress(-1, "Comparing file contents… ("+humanCount(cached)+" already read this scan)")
 	}
@@ -410,6 +418,9 @@ func (s *Server) dupWindow(files []fEnt, match MatchOpts, cache *hashCache, canc
 	parallelEach(pending, cancel, func(e pEnt) {
 		pfx, err := hashFile(e.f.openContent, 64*1024, cancel)
 		if err != nil {
+			if !cancelled(cancel) {
+				acc.noteUnreadable(e.f.path, err)
+			}
 			return
 		}
 		pmu.Lock()
@@ -475,6 +486,9 @@ func (s *Server) dupWindow(files []fEnt, match MatchOpts, cache *hashCache, canc
 		done := atomic.AddInt64(&hashedBytes, e.f.size)
 		s.setProgress(lo+span*(0.15+0.85*float64(done)/float64(max64(totalBytes, 1))), label)
 		if err != nil {
+			if !cancelled(cancel) {
+				acc.noteUnreadable(e.f.path, err)
+			}
 			return
 		}
 		pfx := missPfx[e.f.path]
